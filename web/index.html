@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="darkreader-lock">
+<title>catpad</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <button id="collapse" type="button" title="Hide the notes and the agent">◂ Notes</button>
+  <h1>catpad</h1>
+  <span class="sub">category theory notepad</span>
+  <span class="grow"></span>
+  <span id="agent-pill" class="pill busy" hidden>agent working</span>
+  <button id="reset" type="button" title="Throw away your notes and your Lean edits and load the example again">Reset to example</button>
+  <span id="status" class="pill">connecting</span>
+</header>
+<main>
+  <section id="idea">
+    <div class="pane-head"><span class="label">Notes</span><span class="note">any notation, the agent reads it</span></div>
+    <textarea id="notes" spellcheck="false" autocapitalize="none" autocomplete="off" aria-label="Notes"
+      placeholder="Paste an expression in any notation: Unicode, LaTeX, plain ASCII.&#10;&#10;  (-1)^c F(a) F(b-c) + ... = 0&#10;  \sum_{k} \binom{n}{k} = 2^n&#10;  hom(F A, B) ≅ hom(A, G B)&#10;&#10;Then ask the agent to formalize it in Lean, look for structure in it, or draw it. Select part of it to ask about just that part."></textarea>
+    <div class="quick">
+      <button type="button" data-quick="formalize" title="State what is in the notes in Lean">Formalize</button>
+      <button type="button" data-quick="explore" title="Look for categorical structure in the notes and draw the most promising reading">Explore</button>
+      <button type="button" data-quick="draw" title="Draw or redraw diagrams for what the Lean says now">Draw</button>
+    </div>
+    <div id="agent">
+      <div class="pane-head"><span class="label">Agent</span><span id="backend" class="note">connecting</span><span class="grow"></span><button id="new-chat" type="button" title="Forget this conversation and start another">New conversation</button></div>
+      <div id="log" aria-live="polite"></div>
+      <div id="composer">
+        <div id="attach" class="chip" hidden><span class="what"></span><button type="button" class="x" title="Do not attach the selection">×</button></div>
+        <textarea id="prompt" rows="2" spellcheck="true" aria-label="Message to the agent" placeholder="Ask about the notes, the Lean, or a diagram. Enter sends, Shift+Enter is a new line."></textarea>
+        <div class="row"><span class="grow"></span><button id="stop" type="button" hidden>Stop</button><button id="send" type="button" class="primary">Send</button></div>
+      </div>
+      <div id="nobackend" class="hint" hidden></div>
+    </div>
+  </section>
+  <div class="split" data-split="0" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+  <section id="left">
+    <div id="editor" class="editor">
+      <div class="inner">
+        <div class="gutter" aria-hidden="true"></div>
+        <div class="code">
+          <div class="bands" aria-hidden="true"></div>
+          <div class="flashes" aria-hidden="true"></div>
+          <pre class="marks" aria-hidden="true"></pre>
+          <pre class="hl" aria-hidden="true"></pre>
+          <textarea spellcheck="false" autocapitalize="none" autocomplete="off" autocorrect="off" aria-label="Lean source"></textarea>
+        </div>
+      </div>
+    </div>
+    <div id="goal" hidden></div>
+    <div id="messages" aria-live="polite"></div>
+  </section>
+  <div class="split" data-split="1" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+  <section id="right">
+    <div id="diagrams"></div>
+    <div id="inspector"><p class="hint">Click an object, an arrow or a ⟳ in a diagram. Or put the cursor on a definition in the code.</p></div>
+  </section>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

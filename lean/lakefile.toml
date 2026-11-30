@@ -1,0 +1,6 @@
+name = "catpad"
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.35.0"

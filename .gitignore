@@ -1,0 +1,6 @@
+.env
+lean/.lake/
+node_modules/
+.DS_Store
+result
+.direnv/
