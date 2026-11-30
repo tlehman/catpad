@@ -7,7 +7,7 @@ catpad keeps four components in sync:
 1. Notes: a freeform box for pasting expressions in any notation.
 2. Agent: an LLM agent loop that reads the notes, writes Lean, fixes errors, and draws diagrams.
 3. Lean: an editable Lean 4 + Mathlib buffer with the language server's hover docs, goal at cursor, and completion. Every edit is checked. Errors show inline, and you can fix them by hand or hand them to the agent.
-4. Diagrams: TikZ panels generated from a `diagram` DSL in the Lean buffer. They redraw whenever Lean finishes.
+4. Diagrams: TikZ panels generated from a `diagram` DSL in the Lean buffer. They redraw whenever Lean finishes, and you can draw in them.
 
 On the diagrams, each part is bound to a Lean term:
 
@@ -15,7 +15,7 @@ On the diagrams, each part is bound to a Lean term:
 - Put the cursor on a definition, and everything drawn from it lights up in the diagrams.
 - Edit the code, and Lean checks it and TeX draws the diagrams again.
 - Math in a comment, written `$inline$` or `$$display$$`, is typeset in place. Put the caret in it to see and edit its source.
-- Drag an object or a ⟳, and its `at (row, column)` is rewritten in the code.
+- Draw in a diagram, and the lines of its `diagram` block are written in the code. See "Drawing".
 
 ```sh
 ./run.sh        # http://127.0.0.1:8792/   (PORT changes it)
@@ -117,6 +117,45 @@ All optional. `.env.example` lists them with their defaults, and `run.sh` loads 
 
 Nothing is built or cached in this directory. The compiled prelude and the rendered diagrams go to `~/.cache/catpad`.
 
+## Drawing
+
+You can start from the picture. Draw the shape first, then make the Lean agree with it.
+
+The tools are above the diagrams:
+
+- New diagram: an empty `diagram` block at the end of the buffer.
+- Object: click an empty place in a diagram.
+- Arrow: drag from one object to another. Back onto the same object makes a loop.
+- 2-cell: drag from one arrow to another. The two arrows get names if they had none.
+- Commutes: click inside a cell to put a ⟳ there.
+- Select: click to select, drag an object or a ⟳ to move it. Escape comes back to this tool, and Delete takes out what is selected, with whatever is drawn on it.
+
+What you draw is not bound to anything yet. It appears as a dashed box or a dotted arrow labelled `?`, and as a line with no `:= term` in the code. The inspector under the diagrams shows the selected item's fields: its term, name, label, bend, dashes. Fill the term in there, or type it in the code. They are the same text.
+
+Drawing never changes a picture directly. Each stroke is sent to the server as an operation, the server writes it into the buffer as a line of the `diagram` command, Lean checks the buffer, and the picture comes back the way every picture does. So the buffer stays the one thing that is stored, and a drawing is checked by the same Lean as typing. `draw.ts` has the operations.
+
+### The states of an item
+
+Lean puts every item in one state, and the picture shows it:
+
+| state | meaning | in the picture |
+| --- | --- | --- |
+| `ok` | bound to a term that fits where it is drawn | ink |
+| `hole` | drawn, with no term yet | amber, dashed or dotted, `?` |
+| `open` | bound, and nothing contradicts it, but one of its ends is a hole | dim amber |
+| `mismatch` | bound to a term that does not fit | red, and the end it does not fit at lights up when you select it |
+| `error` | the term does not elaborate, or it names something missing | red |
+
+A `hole` is a warning in the buffer, a `mismatch` or an `error` is an error. One item failing does not stop the rest of the diagram from being checked and drawn.
+
+A diagram is `checked` when every item is `ok`, a `sketch` when some are holes or open, and in `clash` when something does not fit. The card's header says which. A sketch is a fine thing to keep around: it is a drawing whose mathematics is not all there yet, and it says so.
+
+When an object is a hole and a bound arrow ends at it, the inspector says what the arrow needs it to be, and one click binds it.
+
+### Asking the agent
+
+"Ask the agent" on a diagram that is not checked, or on one item in the inspector, hands the drawing over. The request is `agent/resolve.md`, filled in with the diagram's source, every item's line and state, what the arrows say about the holes, and what you drew since the agent's last turn. It tells the agent that the drawing is the specification: it may add or change the `:= term` of items that do not check and the Lean above the diagram, and it may not move, rename, re-route or delete what you drew. If what you drew cannot be true, it says so and leaves the hole. Edit that file to change the request.
+
 ## The diagram command
 
 ```lean
@@ -129,17 +168,63 @@ diagram "The sign: n steps scale the bracket by (-1)^n"
 
 Options go before `:=`: `tex r"\Lambda^2 V"` (the label, instead of the pretty-printed term), `bend 30`, `swap` (label on the other side), `dashed`. Inside a `section`, the terms can use its `variable`s.
 
-`hom A B := f` reads a source and target off the type of `f` (a function, anything with a `FunLike` instance, a morphism `X ⟶ Y`, a functor `C ⥤ D`) and compares them with the terms bound to `A` and `B`. An arrow that doesn't fit is an error in the code and red in the diagram.
+The `:= term` is optional on every item. Without it the item is drawn and not bound, which is how a drawing starts:
 
-`comm` only checks that its term is a proof. It shows the statement. It does not check that the statement is about the arrows around it.
+```lean
+diagram "A sketch"
+  obj C at (0, 0) := C
+  obj D at (0, 1.5) := D
+  hom F : C D bend 40 := F            -- a named arrow
+  hom G : C D bend -40 swap           -- drawn, not bound yet
+  cell F G := η                       -- a 2-cell between two named arrows
+```
+
+`hom A B := f` reads a source and target off the type of `f` (a function, anything with a `FunLike` instance, a morphism `X ⟶ Y`, an isomorphism `X ≅ Y`, a functor `C ⥤ D`, an equivalence `C ≌ D`) and compares them with the terms bound to `A` and `B`. An arrow that doesn't fit is an error in the code and red in the diagram.
+
+`cell F G := η` does the same one level up. It reads a source and target off the type of `η` (a natural transformation or any 2-morphism `F ⟶ G`, a natural isomorphism `F ≅ G`, an equation `f = g`) and compares them with the terms bound to the arrows named `F` and `G`.
+
+`comm` only checks that its term is a proof. It shows the statement. It does not check that the statement is about the arrows around it. A `cell` between two arrows bound to an equation is checked against both.
 
 ## How it works
 
-- `lean/Prelude.lean` defines `diagram`. It elaborates every term and reports one JSON diagnostic per diagram: for each item its pretty-printed term and type, the source range of the term, and the range of the declaration behind it. The server compiles it once to a module, `Diagram`.
+- `lean/Prelude.lean` defines `diagram`. It elaborates every term on its own and reports one JSON diagnostic per diagram: for each item its state and the reason for it, its pretty-printed term and type, the source ranges of the item and of its term, and the range of the declaration behind it. The server compiles it once to a module, `Diagram`.
 - `server.ts` runs `lean --server` and keeps the buffer as one document in it, behind a hidden first line `import Mathlib import Diagram`. On each edit Lean re-elaborates from the change down. The server turns each diagram's JSON into TikZ and runs tectonic and pdftocairo to get an SVG. Item k is drawn in the colour (1, 2, k+3), so the colour of an SVG element says which item it draws. The server replaces it with `data-k="k"`. Hover, the goal at the cursor and completion (as you type, or Ctrl+Space) are the language server's, passed through.
+- `draw.ts` is the way back from a picture to the buffer: it carries out a drawing operation on what Lean reported and prints it as lines of the DSL.
 - `agent.ts` runs the agent loop and the MCP endpoint on top of the same Lean session.
 - `history.ts` keeps the commits in SQLite, through Bun's built-in `bun:sqlite`.
-- `web/` is the page: plain JavaScript, no build.
+- `web/` is the page: plain JavaScript, no build. `web/machine.js` is read by the server too.
+
+### Both directions
+
+Information runs along one line, through the same stations both ways:
+
+```
+notes ─▶ agent ─▶ buffer ─▶ Lean ─▶ spec ─▶ TikZ ─▶ picture      left to right
+agent ◀─ report ◀─ states ◀─ Lean ◀─ buffer ◀─ op ◀─ picture     right to left
+```
+
+Left to right is derivation: each station is computed from the one before it and from nothing else. Right to left is editing: a drawing operation is carried out on the spec, printed into the buffer, and from there it runs left to right again. Nothing is changed in the middle of the line. Whoever changes the buffer (you typing, you drawing, the agent, a restore) goes through one function in `server.ts`, `setCode`, which is where the pages, the agent's view of the buffer and the history hear of it.
+
+### The states
+
+Everything that can be in more than one condition has its states named, with the moves between them, either as a table (`machine` in `web/machine.js`) or as one function that derives the state from the facts. `web/machine.js` starts with the list:
+
+| what | states | where |
+| --- | --- | --- |
+| an item of a diagram | ok, open, hole, mismatch, error | `lean/Prelude.lean` |
+| a diagram | empty, checked, sketch, clash | `diagramState` |
+| Lean, the process | stopped, starting, ready, failed | `server.ts` |
+| Lean, the document | closed, elaborating, elaborated | `server.ts` |
+| the check of the pad | down, checking, rendering, settled | `server.ts`, `padCheck` |
+| what the agent knows of the buffer | first, restored, same, typed, drawn | `server.ts`, `agentView` |
+| a turn of the agent | idle, running, stopping | `agent.ts` |
+| the page and the server | offline, starting, ready | `app.js`, `link` |
+| the editor and Lean | clean, dirty, checking, stopped | `app.js`, `sync` |
+| a diagram's picture | fresh, stale, broken | `app.js`, `cardState` |
+| the drawing tool | move, obj, hom, cell, comm | `app.js`, `tool` |
+| the pointer on a diagram | idle, armed, moving, linking | `app.js`, `gesture` |
+
+Two of these gate drawing. A diagram can be drawn in only when the editor and Lean are `clean` and its picture is `fresh`, because a drawing is written into the source ranges Lean reported, and those are ranges of the text it checked. And nobody draws while the agent's turn is `running`.
 
 ## Security
 
@@ -156,7 +241,8 @@ The notes and the buffer live in the browser's local storage. "Reset to example"
 
 The pad keeps a history in a local SQLite database, `catpad.db` next to `server.ts` (`CATPAD_DB` to put it elsewhere). It works like git, for one document. A commit is a snapshot of the notes, the Lean buffer, the agent's conversation and the diagrams, taken together, so the four always agree with each other.
 
-- The pad commits itself when the agent finishes a turn, and when you have edited and then stopped for 20 seconds. Your edits are committed apart from the agent's: once before its turn starts, and once when it ends.
+- The pad commits itself when the agent finishes a turn, when you draw in a diagram, and when you have typed and then stopped for 20 seconds. Your edits are committed apart from the agent's: once before its turn starts, and once when it ends.
+- A stroke in a diagram is a commit of its own, made as soon as Lean and TeX have drawn it, with a message that says what was drawn: `Draw in “The sign”: add arrow A → B`. Strokes faster than Lean share a commit. In the tree these commits are dashed circles.
 - "History" in the header draws the commits as the tree they are: newest at the top, a lane for each branch, a line from every commit to its parent. Write a message and press Commit to make one yourself. If nothing has changed since the last commit, that commit gets your message.
 - Click a commit to go there: the notes, the buffer, the conversation and the diagrams all go back at once. Whatever was not committed is committed first, so going back loses nothing.
 - Going back and then changing something starts a new branch from there (`branch-2`, `branch-3`, and so on). The branch you left stays. The branches are listed above the tree: click one to go to its tip, and use ✎ to rename the one you are on.

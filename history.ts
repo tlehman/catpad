@@ -31,7 +31,9 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex").slice(0,
 // restored commit shows its diagrams at once and not after a check.
 export interface Check { ms: number; failed: boolean; messages: unknown[]; diagrams: { svg?: string; [k: string]: unknown }[] }
 export interface Tree { notes: string; code: string; log: unknown[]; check: Check | null; agent: unknown }
-export type Kind = "edit" | "agent" | "manual";
+// Who made a commit: the user typing (`edit`), the user drawing in the diagram
+// pane (`diagram`), the agent's turn (`agent`), or the user pressing Commit (`manual`).
+export type Kind = "edit" | "diagram" | "agent" | "manual";
 export interface Commit { id: string; parent: string | null; at: number; kind: Kind; message: string; branch: string }
 export interface Branch { name: string; tip: string; at: number }
 

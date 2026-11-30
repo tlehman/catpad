@@ -21,6 +21,23 @@
 // tools read and write it. When the agent changes the buffer the server checks
 // it itself, page or no page, and tells every page.
 //
+// Information runs both ways along one line, and through the same stations:
+//
+//   notes ─▶ agent ─▶ buffer ─▶ Lean ─▶ spec ─▶ TikZ ─▶ picture      (left to right)
+//   agent ◀─ report ◀─ states ◀─ Lean ◀─ buffer ◀─ op ◀─ picture     (right to left)
+//
+// Left to right is derivation: each station is computed from the one before
+// it and from nothing else. Right to left is editing: a drawing operation on
+// the picture is carried out on the spec and printed into the buffer
+// (draw.ts), and from there it goes left to right again like any other edit.
+// So the picture is never changed directly, a drawing is checked by the same
+// Lean as typing, and the buffer stays the one thing that is stored.
+//
+// Whoever changes the buffer (the user typing, the user drawing, the agent, a
+// restore from the history) goes through `setCode`, which is also where the
+// history hears of it. The states everything here can be in are named in
+// web/machine.js.
+//
 //   CATPAD_LEAN_DIR   a built Lake project with Mathlib (default ./lean)
 //   CATPAD_SANDBOX=0  run Lean without a sandbox (bwrap on Linux, sandbox-exec on macOS)
 //   CATPAD_DB         the history's SQLite database (default ./catpad.db)
@@ -33,8 +50,10 @@ import { createHash } from "crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
-import { Agent, readPrompt, TOOLS, TOOL_NAMES, type AgentEvent, type Selection, type ToolResult } from "./agent";
+import { Agent, readPrompt, readTemplate, TOOLS, TOOL_NAMES, type AgentEvent, type Selection, type ToolResult } from "./agent";
+import { applyOp, diagramHead, itemLine, resolveRequest, type Item, type Op, type Spec } from "./draw";
 import { History, type Check, type Kind } from "./history";
+import { diagramState, machine, stateOf, tallyText } from "./web/machine.js";
 
 const HERE = import.meta.dir;
 const LEAN_DIR = process.env.CATPAD_LEAN_DIR || join(HERE, "lean");
@@ -130,35 +149,52 @@ class Lean {
   private nextId = 0;
   private pending = new Map<number, (r: any) => void>();
   private uri = "";
-  private open = false;
+  // The process: stopped → starting → ready → stopped again when it exits or
+  // is killed. A start that fails is `failed`, and can be tried again.
+  private life = machine("lean", "stopped", {
+    stopped: { START: "starting", FAIL: "failed" },
+    starting: { UP: "ready", FAIL: "failed", EXIT: "stopped" },
+    ready: { EXIT: "stopped" },
+    failed: { START: "starting", EXIT: "failed" },
+  });
+  // The document in it: closed until the first buffer is sent, then
+  // elaborating, then elaborated, and elaborating again with every new text
+  // (or when Lean finds it has more to do after all).
+  private doc = machine("document", "closed", {
+    closed: { SEND: "elaborating" },
+    elaborating: { SEND: "elaborating", MORE: "elaborating", DONE: "elaborated", CLOSE: "closed" },
+    elaborated: { SEND: "elaborating", MORE: "elaborating", DONE: "elaborated", CLOSE: "closed" },
+  });
   version = 0;
   private sentAt = 0;
   private took = 0;
   private text = "";
   private diagnostics: any[] = [];
-  private done = false;
   private doneTimer: Timer | undefined;
   private watchdog: Timer | undefined;
-  ready = false;
   error: string | null = null;
   listener: Listener = () => {};
 
   private starting: Promise<void> | null = null;
 
   // The buffer Lean has now (or is checking), and whether it has finished with it.
-  get code(): string | null { return this.open ? this.text.slice(HEADER.length) : null; }
-  get finished(): boolean { return this.done; }
+  get code(): string | null { return this.doc.is("closed") ? null : this.text.slice(HEADER.length); }
+  get finished(): boolean { return this.doc.is("elaborated"); }
+  get ready(): boolean { return this.life.is("ready"); }
+  get phase(): string { return this.life.state; }
 
   // Starts Lean unless it is running. Callers that arrive while it is starting wait for the same start.
   start(): Promise<void> {
     if (this.ready && this.proc) return Promise.resolve();
     return (this.starting ??= (async () => {
+      this.life.send("START");
       try {
         this.env ??= await leanEnv();
         await this.spawn();
-        this.ready = true;
+        this.life.send("UP");
         this.error = null;
       } catch (e: any) {
+        this.life.send("FAIL");
         this.error = String(e.message ?? e);
         console.error(this.error);
       } finally {
@@ -206,14 +242,14 @@ class Lean {
     this.uri = `file://${cwd}/Catpad.lean`;
     const proc = spawn(cmd, { cwd: prelude, env: procEnv, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
     this.proc = proc;
-    this.open = false;
+    this.doc.send("CLOSE");
     this.text = "";
     this.pending.clear();
     this.read(proc);
     proc.exited.then(() => {
       if (this.proc !== proc) return;
       this.proc = null;
-      this.ready = false;
+      this.life.send("EXIT");
       for (const done of this.pending.values()) done(null);
       this.pending.clear();
       this.listener({ type: "down" });
@@ -228,6 +264,8 @@ class Lean {
     clearTimeout(this.doneTimer);
     const p = this.proc;
     this.proc = null;
+    this.life.send("EXIT");
+    this.doc.send("CLOSE");
     try { p?.kill(9); } catch {}
   }
 
@@ -272,16 +310,16 @@ class Lean {
       this.write({ id: m.id, result: null }); // the server asking the client something (registerCapability, refresh)
     } else if (m.method === "textDocument/publishDiagnostics" && m.params.version === this.version) {
       this.diagnostics = m.params.diagnostics;
-      if (this.done) this.finish();
+      if (this.finished) this.finish();
     } else if (m.method === "$/lean/fileProgress" && m.params.textDocument.version === this.version) {
       const processing: any[] = m.params.processing;
       clearTimeout(this.doneTimer);
       if (processing.length) {
-        this.done = false;
+        this.doc.send("MORE");
         this.listener({ type: "progress", version: this.version, line: Math.max(0, Math.min(...processing.map((p) => p.range.start.line)) - 1) });
       } else {
         // Nothing left to elaborate. The last diagnostics can trail this by a moment.
-        this.doneTimer = setTimeout(() => { this.done = true; this.finish(); }, 40);
+        this.doneTimer = setTimeout(() => { if (this.doc.send("DONE")) this.finish(); }, 40);
       }
     }
   }
@@ -307,16 +345,17 @@ class Lean {
     if (!this.ready || !this.proc) await this.start();
     if (!this.ready || !this.proc) throw new Error(this.error ?? "Lean did not start");
     const text = HEADER + code;
-    if (this.open && text === this.text) {
+    if (!this.doc.is("closed") && text === this.text) {
       // Nothing changed, so Lean will say nothing new. Report what it said about this text.
-      if (this.done) setTimeout(() => this.done && this.finish(), 0);
+      if (this.finished) setTimeout(() => this.finished && this.finish(), 0);
       return this.version;
     }
     this.text = text;
     this.version++;
-    if (DEBUG) console.log(`lean: sending v${this.version + 0}: ${text.length} chars, ${text.split("\n").length} lines, open=${this.open}, uri=${this.uri}`);
+    if (DEBUG) console.log(`lean: sending v${this.version + 0}: ${text.length} chars, ${text.split("\n").length} lines, document ${this.doc.state}, uri=${this.uri}`);
     this.sentAt = Date.now();
-    this.done = false;
+    const first = this.doc.is("closed");
+    this.doc.send("SEND");
     this.diagnostics = [];
     this.took = 0;
     clearTimeout(this.doneTimer);
@@ -325,17 +364,15 @@ class Lean {
     clearTimeout(this.watchdog);
     const version = this.version;
     this.watchdog = setTimeout(async () => {
-      if (version !== this.version || this.done) return;
+      if (version !== this.version || this.finished) return;
       console.error(`lean: v${version} ran past ${TIMEOUT_MS / 1000} s, restarting`);
       this.stop();
-      this.ready = false;
       this.listener({ type: "done", version, ms: TIMEOUT_MS, failed: true, messages: [{ severity: "error", text: `Lean ran past ${TIMEOUT_MS / 1000} s on this buffer, so it was stopped and is starting again. Change the buffer to check it again.`, line: 0, ch: 0 }] });
       await this.start();
     }, TIMEOUT_MS);
     const textDocument = { uri: this.uri, version: this.version };
-    if (this.open) this.notify("textDocument/didChange", { textDocument, contentChanges: [{ text }] });
-    else this.notify("textDocument/didOpen", { textDocument: { ...textDocument, languageId: "lean4", text } });
-    this.open = true;
+    if (first) this.notify("textDocument/didOpen", { textDocument: { ...textDocument, languageId: "lean4", text } });
+    else this.notify("textDocument/didChange", { textDocument, contentChanges: [{ text }] });
     return this.version;
   }
 
@@ -373,15 +410,6 @@ class Lean {
 }
 
 // ---------- TikZ ----------
-
-interface Item {
-  kind: "obj" | "hom" | "comm";
-  id: string; term: string; type: string; tex: string | null;
-  row?: number; col?: number; src?: string; tgt?: string;
-  bend?: number; swap?: boolean; dashed?: boolean; ok?: boolean; how?: string;
-  range?: any; item?: any;
-}
-interface Spec { title: string; range: any; items: Item[] }
 
 const TEX: Record<string, string> = {
   "ℤ": "\\mathbb{Z}", "ℕ": "\\mathbb{N}", "ℚ": "\\mathbb{Q}", "ℝ": "\\mathbb{R}", "ℂ": "\\mathbb{C}",
@@ -440,9 +468,15 @@ const MAX_ITEMS = 250;
 const XCM = 4.2, YCM = 2.6;
 const UNIT = { x: XCM * 28.3465, y: YCM * 28.3465 };
 
+// The picture says what state each item is in as well as what it is. An
+// object that is not bound (or whose term does not elaborate) is its name in
+// a dashed box. An arrow with no term is dotted and labelled `?`. The colour
+// of a state is the page's to choose (style.css), since every element knows
+// its item.
 export function tikz(spec: Spec): string {
   const items = spec.items.slice(0, MAX_ITEMS);
-  const name = new Map<string, string>();
+  const node = new Map<string, string>(); // an object's name → its TikZ node
+  const mid = new Map<string, string>(); // a named arrow → the node at its middle, where 2-cells attach
   const n = (x: number) => Number(x.toFixed(4));
   const L: string[] = [
     "\\documentclass[tikz,border=8pt]{standalone}",
@@ -452,19 +486,36 @@ export function tikz(spec: Spec): string {
     "\\begin{document}",
     `\\begin{tikzpicture}[x=${XCM}cm,y=${YCM}cm]`,
   ];
+  const cd = (k: number) => `\\path[commutative diagrams/.cd, every arrow, every label, /tikz/color=k${k}]`;
   items.forEach((it, k) => {
     if (it.kind !== "obj") return;
-    name.set(it.id, `n${k}`);
-    L.push(`\\node[text=k${k}] (n${k}) at (${n(it.col!)},${n(-it.row!)}) {$${it.tex ?? texify(it.term)}$};`);
+    if (!node.has(it.id!)) node.set(it.id!, `n${k}`);
+    const bound = stateOf(it) === "ok" && it.term != null;
+    const box = bound ? "" : `, draw=k${k}, densely dashed, rounded corners=2pt, inner sep=4pt`;
+    L.push(`\\node[text=k${k}${box}] (n${k}) at (${n(it.col!)},${n(-it.row!)}) {$${it.tex ?? texify(bound ? it.term! : String(it.id))}$};`);
   });
+  // An empty diagram is still a place to draw in.
+  if (!node.size) L.push("\\path (0,0) rectangle (1,-1);");
   items.forEach((it, k) => {
+    const hole = stateOf(it) === "hole";
     if (it.kind === "hom") {
-      const a = name.get(it.src!), b = name.get(it.tgt!);
+      const a = node.get(it.src!), b = node.get(it.tgt!);
       if (!a || !b) return;
-      const edge = [it.bend ? `/tikz/bend left=${n(it.bend)}` : "", it.dashed ? "dashed" : ""].filter(Boolean).join(", ");
-      L.push(`\\path[commutative diagrams/.cd, every arrow, every label, /tikz/color=k${k}] (${a}) edge[${edge}] node[${it.swap ? "swap" : ""}] {$${it.tex ?? texify(it.term, true)}$} (${b});`);
+      // An arrow from an object to itself is a loop: above it, or below with a negative bend.
+      const loop = `/tikz/every loop/.style={/tikz/min distance=11mm}, /tikz/loop ${it.bend! < 0 ? "below" : "above"}`;
+      const edge = [a === b ? loop : it.bend ? `/tikz/bend left=${n(it.bend)}` : "", it.dashed ? "dashed" : "", hole ? "/tikz/densely dotted" : ""].filter(Boolean).join(", ");
+      const label = it.tex ?? (it.term != null ? texify(it.term, true) : "?");
+      L.push(`${cd(k)} (${a}) edge[${edge}] node[${it.swap ? "swap" : ""}] {$${label}$} node[/tikz/auto=false, /tikz/anchor=center, /tikz/pos=0.5, /tikz/inner sep=2pt] (m${k}) {} (${b});`);
+      if (it.name && !mid.has(it.name)) mid.set(it.name, `m${k}`);
+    } else if (it.kind === "cell") {
+      const a = mid.get(it.src!), b = mid.get(it.tgt!);
+      if (!a || !b || a === b) return;
+      // The double line is the edge's own: TikZ starts every path single again.
+      const edge = ["/tikz/commutative diagrams/Rightarrow", "/tikz/shorten <=2pt", "/tikz/shorten >=2pt", it.bend ? `/tikz/bend left=${n(it.bend)}` : "", it.dashed ? "dashed" : "", hole ? "/tikz/densely dotted" : ""].filter(Boolean).join(", ");
+      const label = it.tex ?? (it.term != null ? texify(it.term, true) : "?");
+      L.push(`${cd(k)} (${a}) edge[${edge}] node[${it.swap ? "swap" : ""}] {$${label}$} (${b});`);
     } else if (it.kind === "comm") {
-      L.push(`\\node[text=k${k}] at (${n(it.col!)},${n(-it.row!)}) {$${it.tex ?? "\\circlearrowright"}$};`);
+      L.push(`\\node[text=k${k}] at (${n(it.col!)},${n(-it.row!)}) {$${it.tex ?? (hole ? "\\circlearrowright^{?}" : "\\circlearrowright")}$};`);
     }
   });
   L.push("\\end{tikzpicture}", "\\end{document}", "");
@@ -473,12 +524,14 @@ export function tikz(spec: Spec): string {
 
 // pdftocairo's SVG, with every element tagged by the item it draws
 // (`data-k`), colours turned into `currentColor`, and ids made unique so
-// several diagrams can share a page.
+// several diagrams can share a page. White is the gap of a double arrow (a
+// 2-cell's ⇒), and becomes the card's own background.
 export function tagSvg(svg: string, key: string): string {
   const colour = (v: string): string | null => {
     const m = v.match(/^rgb\(([\d.]+)%, ?([\d.]+)%, ?([\d.]+)%\)$/);
     if (!m) return null;
     const [r, g, b] = [m[1], m[2], m[3]].map((p) => Math.round(Number(p) * 2.55));
+    if (r === 255 && g === 255 && b === 255) return "gap";
     if (r === 0 && g === 0 && b === 0) return "";
     if (r === 1 && g === 2 && b >= 3) return String(b - 3);
     return null;
@@ -490,6 +543,7 @@ export function tagSvg(svg: string, key: string): string {
       const a = attrs.replace(/\b(fill|stroke)="(rgb\([^"]*\))"/g, (all: string, prop: string, v: string) => {
         const c = colour(v);
         if (c == null) return all;
+        if (c === "gap") return `${prop}="var(--panel, white)"`;
         if (c !== "") k = c;
         return `${prop}="currentColor"`;
       });
@@ -559,7 +613,7 @@ interface Checked {
 }
 
 const pad = {
-  code: "", // the buffer, as the page or the agent last set it
+  code: "", // the buffer, as whoever wrote it last set it (see setCode)
   known: false, // whether anyone has set it since the server started
   notes: "",
   last: null as Checked | null, // the latest finished check of Lean's current version
@@ -570,7 +624,74 @@ const pad = {
   afterTurn: null as string | null,
   // Whether the pad was put back from its history since the agent's last turn.
   restored: false,
+  // What was drawn in the diagram pane, one line per operation: since the
+  // agent's last turn (it is told), and since the last commit (the commit says).
+  drawn: [] as string[],
+  uncommitted: [] as { title: string; what: string }[],
 };
+
+// Who changed the buffer. `user` typed in the editor, `diagram` is the user
+// drawing in the diagram pane, `agent` is a tool call, `restore` is a commit
+// coming back from the history.
+type By = "user" | "diagram" | "agent" | "restore";
+
+// Every change to the buffer goes through here, whichever way it travelled,
+// so that the pad, the pages, the agent's view of the buffer and the history
+// hear of it in one place. A page that typed the text has it already. Any
+// other change is sent to every page, which takes it as an edit.
+function setCode(code: string, by: By, more: { title?: string; what?: string; focus?: { d: number; k: number | null } | null } = {}) {
+  const changed = code !== pad.code || !pad.known;
+  pad.code = code;
+  pad.known = true;
+  if (by === "agent") pad.agentSeen = code;
+  if (by === "diagram" && more.what) {
+    pad.drawn.push(`${JSON.stringify(more.title ?? "")}: ${more.what}`);
+    pad.uncommitted.push({ title: more.title ?? "", what: more.what });
+  }
+  if (by === "restore") {
+    pad.agentSeen = null;
+    pad.afterTurn = null;
+    pad.restored = true;
+    pad.drawn = [];
+    pad.uncommitted = [];
+    return; // the restore tells the pages itself, with the rest of the commit
+  }
+  if (by !== "user") broadcast({ type: "buffer", code, by, focus: more.focus ?? null });
+  // A stroke of a drawing is a whole step, so it is committed as soon as Lean
+  // and TeX have drawn it (strokes faster than that share a commit). Typing
+  // is committed when it pauses.
+  if (by === "diagram") void save("edit");
+  else if (changed) saveSoon();
+}
+
+// The check of the buffer as it is now: how far Lean and TeX have got with it.
+//
+//   down       Lean is not running: it is starting, or it could not start
+//   checking   Lean has not finished with this text (or has not been sent it)
+//   rendering  Lean has, so the diagrams' items and states are known; TeX has not
+//   settled    both have
+type PadCheck = { state: "down" | "checking" } | { state: "rendering" | "settled"; checked: Checked };
+function padCheck(): PadCheck {
+  const c = pad.last;
+  if (c && c.code === pad.code && c.version === lean.version && lean.finished)
+    return { state: c.rendered.some((r) => !r) ? "rendering" : "settled", checked: c };
+  return { state: lean.ready ? "checking" : "down" };
+}
+
+// What the agent knows of the buffer when a turn starts.
+//
+//   first     it has not had a turn since catpad started or the conversation was reset
+//   restored  the pad was put back from its history since its last turn
+//   same      nobody has changed the buffer since its last turn
+//   typed     the user has, in the editor
+//   drawn     the user has, in the diagram pane (and perhaps in the editor too)
+type AgentView = "first" | "restored" | "same" | "typed" | "drawn";
+function agentView(): AgentView {
+  if (pad.restored) return "restored";
+  if (pad.afterTurn == null) return "first";
+  if (pad.drawn.length) return "drawn";
+  return pad.afterTurn === pad.code ? "same" : "typed";
+}
 
 // A range the prelude reported, moved from the document's lines to the buffer's.
 const shift = (r: any) => (r ? { ...r, line: r.line - 1, endLine: r.endLine - 1 } : r);
@@ -582,6 +703,7 @@ function digest(ev: { version: number; ms: number; messages: Msg[]; failed?: boo
     try {
       const spec = JSON.parse(x.text.slice(MARK.length));
       spec.range = shift(spec.range);
+      spec.titleAt = shift(spec.titleAt);
       for (const it of spec.items) for (const k of ["range", "item", "decl", "at"]) it[k] = shift(it[k]);
       specs.push(spec);
     } catch {}
@@ -651,8 +773,8 @@ async function submit(code: string): Promise<number> {
 async function current(): Promise<Outcome> {
   for (let attempt = 0; attempt < 3; attempt++) {
     let v: number;
-    if (pad.last && pad.last.code === pad.code && pad.last.version === lean.version && lean.finished && lean.code === pad.code) v = lean.version;
-    else if (lean.code === pad.code && lean.ready) v = lean.version;
+    const now = padCheck().state;
+    if (now === "rendering" || now === "settled" || (lean.code === pad.code && lean.ready)) v = lean.version;
     else {
       try { v = await submit(pad.code); } catch (e: any) { return { ok: false, reason: String(e?.message ?? e) }; }
     }
@@ -749,23 +871,10 @@ async function report(c: Checked): Promise<string> {
     if (c.messages.length > shown.length) out.push(`- … and ${c.messages.length - shown.length} more`);
   }
   if (c.specs.length) {
-    out.push("", "Diagrams:");
+    out.push("", "Diagrams (each item: its line, what it is bound to, and [its state: ok, hole, open, MISMATCH or ERROR, with the reason]):");
     c.specs.forEach((s, i) => {
-      const r = s.range;
-      out.push(`${i + 1}. "${s.title}" (lines ${r ? r.line + 1 : "?"}-${r ? r.endLine + 1 : "?"})`);
-      for (const it of s.items) {
-        const at = it.item ? it.item.line : null;
-        const itemErrors = c.messages.filter((m) => m.severity === "error" && at != null && m.line! >= it.item.line && m.line! <= it.item.endLine);
-        const where = at != null ? `line ${at + 1}: ` : "";
-        const opts = [it.tex ? `tex "${it.tex}"` : "", it.bend ? `bend ${it.bend}` : "", it.swap ? "swap" : "", it.dashed ? "dashed" : ""].filter(Boolean).join(" ");
-        let status: string;
-        if (it.kind === "obj") status = itemErrors.length ? "ERROR" : "ok";
-        else if (it.kind === "hom") status = it.ok ? `ok (${it.how})` : itemErrors.length ? `ERROR (${it.how ? `as a ${it.how}, ` : ""}endpoints do not match or the term does not elaborate)` : "ERROR";
-        else status = it.ok ? "ok, a proof" : "ERROR, not a proof";
-        if (it.kind === "obj") out.push(`   - ${where}obj ${it.id} at (${it.row}, ${it.col})${opts ? " " + opts : ""} := ${one(it.term)} : ${one(it.type)}  [${status}]`);
-        else if (it.kind === "hom") out.push(`   - ${where}hom ${it.src} → ${it.tgt}${opts ? " " + opts : ""} := ${one(it.term)} : ${one(it.type)}  [${status}]`);
-        else out.push(`   - ${where}comm at (${it.row}, ${it.col})${opts ? " " + opts : ""} := ${one(it.term)} : ${one(it.type)}  [${status}]`);
-      }
+      out.push(diagramHead(s, i));
+      for (const it of s.items) out.push("   - " + itemLine(it, c.code));
       const rr = rendered[i];
       out.push(rr.error ? `   TeX failed: ${cut(rr.error.trim(), 600).replace(/\n/g, "\n     ")}` : "   TeX: rendered.");
     });
@@ -775,16 +884,8 @@ async function report(c: Checked): Promise<string> {
 
 const result = (text: string, isError = false): ToolResult => ({ text, isError });
 
-function setBuffer(code: string) {
-  pad.code = code;
-  pad.known = true;
-  pad.agentSeen = code;
-  broadcast({ type: "buffer", code });
-  saveSoon();
-}
-
 async function writeAndCheck(code: string, what: string): Promise<ToolResult> {
-  setBuffer(code);
+  setCode(code, "agent");
   let v: number;
   try { v = await submit(code); } catch (e: any) { return result(`${what}, but Lean could not check it: ${e?.message ?? e}`, true); }
   const o = await waitFor(v);
@@ -857,17 +958,28 @@ async function callTool(name: string, args: any): Promise<ToolResult> {
 function snapshot(selection: Selection | null): string {
   const out = ["<pad>", "Notes (in full):", pad.notes.trim() ? pad.notes : "(empty)"];
   if (selection?.text?.trim()) out.push("", `The user has selected this in the ${selection.from === "lean" ? "Lean buffer" : "notes"}:`, selection.text);
-  const c = pad.last;
+  const now = padCheck();
+  const c = now.state === "rendering" || now.state === "settled" ? now.checked : null;
   let status: string;
-  if (!lean.ready) status = lean.error ? `Lean is not running: ${lean.error.split("\n")[0]}` : "Lean is starting.";
-  else if (!pad.code.trim()) status = "The Lean buffer is empty.";
-  else if (!c || c.code !== pad.code) status = "Lean is checking the buffer.";
+  if (!pad.code.trim()) status = "The Lean buffer is empty.";
+  else if (now.state === "down") status = lean.error ? `Lean is not running: ${lean.error.split("\n")[0]}` : "Lean is starting.";
+  else if (!c) status = "Lean is checking the buffer.";
   else {
     const { errors } = counts(c);
     status = `Lean: ${plural(errors, "error")}, ${plural(c.specs.length, "diagram")}.`;
   }
-  const changed = pad.restored ? "The user has put the pad back to an earlier point in its history: the notes, the buffer and this conversation are as they were then, and the buffer may not be what you last wrote. Read the pad before editing." : pad.afterTurn == null ? "This is your first turn since catpad started or the conversation was reset; read the pad before editing." : pad.afterTurn === pad.code ? "The user has not changed the buffer since your last turn." : "The user has changed the buffer since your last turn.";
-  out.push("", `${status} ${changed}`, "</pad>");
+  const changed = {
+    restored: "The user has put the pad back to an earlier point in its history: the notes, the buffer and this conversation are as they were then, and the buffer may not be what you last wrote. Read the pad before editing.",
+    first: "This is your first turn since catpad started or the conversation was reset; read the pad before editing.",
+    same: "The user has not changed the buffer since your last turn.",
+    typed: "The user has changed the buffer since your last turn.",
+    drawn: "The user has drawn in the diagram pane since your last turn, which changed the buffer: what they drew is listed below. They may have typed in the editor too.",
+  }[agentView()];
+  out.push("", `${status} ${changed}`);
+  // The picture's side of the pad: which state each diagram is in, and what was drawn.
+  if (c?.specs.length) out.push("", "Diagrams (checked: every item is bound and fits. sketch: some items are not bound yet. clash: an item does not fit or does not elaborate):", ...c.specs.map(diagramHead));
+  if (pad.drawn.length) out.push("", "Drawn in the diagram pane since your last turn, in order:", ...pad.drawn.slice(-40).map((x) => "- " + x));
+  out.push("</pad>");
   return out.join("\n");
 }
 
@@ -877,7 +989,7 @@ const agent = new Agent({
   call: callTool,
   snapshot,
   broadcast: (ev: AgentEvent) => broadcast({ type: "agent", ev }),
-  onTurnEnd: () => { pad.afterTurn = pad.code; pad.restored = false; },
+  onTurnEnd: () => { pad.afterTurn = pad.code; pad.restored = false; pad.drawn = []; },
   // A turn is a commit: what was asked, and everything the agent did about it.
   onIdle: () => {
     const asked = [...agent.log].reverse().find((ev) => ev.kind === "user") as { text: string } | undefined;
@@ -899,8 +1011,9 @@ const IDLE_MS = 20000; // how long after the last edit an edit commits itself
 
 // What Lean and TeX made of the buffer as it is now, if they have finished.
 function checkNow(): Check | null {
-  const c = pad.last;
-  if (!c || c.code !== pad.code || c.rendered.some((r) => !r)) return null;
+  const now = padCheck();
+  if (now.state !== "settled") return null;
+  const c = now.checked;
   return {
     ms: c.ms, failed: c.failed, messages: c.messages,
     diagrams: c.specs.map((s, i) => ({ ...s, key: "d" + sha(c.sources[i]), tikz: c.sources[i], unit: UNIT, ...c.rendered[i] })),
@@ -914,6 +1027,15 @@ const announce = () => broadcast(historyNow());
 // Returns whether there was anything to commit.
 function record(kind: Kind, message?: string): boolean {
   if (!pad.known || agent.busy) return false;
+  // Edits that were drawn are a commit of their own kind, and say what was drawn.
+  const drew = pad.uncommitted;
+  pad.uncommitted = [];
+  if (kind === "edit" && drew.length) {
+    kind = "diagram";
+    const titles = [...new Set(drew.map((x) => x.title))];
+    const said = titles.map((t) => `Draw in “${t}”: ` + drew.filter((x) => x.title === t).map((x) => x.what).join("; ")).join(". ");
+    message = said.length > 200 ? said.slice(0, 199) + "…" : said;
+  }
   let c;
   try { c = history.commit({ notes: pad.notes, code: pad.code, log: agent.log, check: checkNow(), agent: agent.state() }, kind, message); }
   catch (e: any) { console.error("history: could not commit:", e?.message ?? e); return false; }
@@ -940,6 +1062,37 @@ function saveSoon() {
   idle = setTimeout(() => void save("edit"), IDLE_MS);
 }
 
+// ---------- drawing: the picture changes the buffer ----------
+
+// One operation from the diagram pane (draw.ts has what they are). It is
+// carried out on the diagrams Lean reported for the buffer as it is now, and
+// on nothing older: the ranges an operation writes to are that check's.
+// Returns why not, or null when the buffer has the drawing in it.
+function draw(code: unknown, d: number, op: Op): string | null {
+  if (agent.busy) return "The agent is working on the buffer. Stop it first, or wait.";
+  if (code !== pad.code) return "The code has changed since this picture was drawn. Wait for Lean to check it.";
+  const now = padCheck();
+  if (now.state !== "rendering" && now.state !== "settled") return now.state === "down" ? "Lean is not running yet." : "Lean has not finished checking the code this picture is drawn from.";
+  const r = applyOp(pad.code, now.checked.specs, d, op);
+  if ("error" in r) return r.error;
+  let title = now.checked.specs[d]?.title ?? "";
+  if (op.op === "new") try { title = JSON.parse(r.code.match(/diagram (".*")\n$/)?.[1] ?? '""'); } catch {}
+  submit(r.code).catch(() => {});
+  setCode(r.code, "diagram", { title, what: r.what, focus: r.focus });
+  return null;
+}
+
+// Hands a diagram that Lean has not caught up with to the agent, with the
+// request agent/resolve.md describes. Returns why not, or null when the turn started.
+function resolve(d: number, k: number | null): string | null {
+  const now = padCheck();
+  if (now.state !== "rendering" && now.state !== "settled") return "Lean has not finished checking the buffer. Ask again when it has.";
+  const req = resolveRequest(readTemplate("resolve"), pad.code, now.checked.specs, d, k, pad.drawn, pad.notes);
+  if ("error" in req) return req.error;
+  if (!agent.busy) { clearTimeout(idle); record("edit"); }
+  return agent.send(req.text, null, req.shown);
+}
+
 // Puts the pad back to a commit: notes, buffer, conversation and diagrams
 // together, and the agent's own context with them, so that it knows what it
 // knew at that commit and nothing that came after. Returns why not, or null
@@ -952,11 +1105,7 @@ function checkout(id: string): string | null {
   record("edit"); // whatever is not committed yet, so a restore loses nothing
   history.checkout(id);
   pad.notes = t.notes;
-  pad.code = t.code;
-  pad.known = true;
-  pad.agentSeen = null;
-  pad.afterTurn = null;
-  pad.restored = true;
+  setCode(t.code, "restore");
   agent.restore(t.log as AgentEvent[], t.agent);
   broadcast({ type: "restore", id, notes: t.notes, code: t.code, log: agent.log, check: t.check });
   announce();
@@ -1078,9 +1227,7 @@ Bun.serve({
       try { m = JSON.parse(String(raw)); } catch { return; }
       const pos = (): Pos | null => (Number.isInteger(m.line) && Number.isInteger(m.ch) && m.line >= 0 && m.ch >= 0 ? { line: m.line, ch: m.ch } : null);
       if (m.type === "check" && typeof m.code === "string") {
-        if (m.code !== pad.code || !pad.known) saveSoon();
-        pad.code = m.code;
-        pad.known = true;
+        setCode(m.code, "user");
         try {
           // Set before the text is sent: Lean can answer before `check` returns.
           owner = { ws, seq: m.seq, version: -1 };
@@ -1114,7 +1261,14 @@ Bun.serve({
         pad.agentSeen = null;
         pad.afterTurn = null;
         pad.restored = false;
+        pad.drawn = [];
         saveSoon();
+      } else if (m.type === "draw" && Number.isInteger(m.d) && m.op && typeof m.op.op === "string") {
+        const err = draw(m.code, m.d, m.op as Op);
+        if (err) ws.send(JSON.stringify({ type: "draw-note", text: err }));
+      } else if (m.type === "resolve" && Number.isInteger(m.d)) {
+        const err = resolve(m.d, Number.isInteger(m.k) ? m.k : null);
+        if (err) ws.send(JSON.stringify({ type: "draw-note", text: err }));
       } else if (m.type === "commit") {
         const note = (text: string) => ws.send(JSON.stringify({ type: "history-note", text }));
         if (agent.busy) return note("The agent is working. Its turn is committed when it ends.");

@@ -7,14 +7,25 @@
 // buffer back with a `buffer` message. The page only shows what it is told.
 //
 // For Lean, state flows one way: the buffer goes to the server on every edit,
-// and what comes back (Lean's messages, each diagram's bound items, each
-// diagram's SVG) replaces what is shown. The binding between the two panes is the list
-// of items: item k of a diagram knows the source ranges of its Lean term and
-// of the declaration behind it, and the SVG elements that draw it carry
-// `data-k="k"`.
+// and what comes back (Lean's messages, each diagram's items, each diagram's
+// SVG) replaces what is shown. The binding between the two panes is the list
+// of items: item k of a diagram knows the source ranges of its line, of its
+// Lean term and of the declaration behind it, and the state Lean found it in,
+// and the SVG elements that draw it carry `data-k="k"`.
+//
+// The diagrams are drawn in as well as looked at. Drawing does not change a
+// picture: it asks the server for an operation on the diagram (`draw`), the
+// server writes it into the buffer as lines of the `diagram` command, and the
+// new picture comes back the way every picture does, through Lean. So what is
+// on screen is always what the buffer says, and an item that was just drawn
+// shows up in whatever state Lean puts it in.
+//
+// What the page can be in is named: see web/machine.js for the list.
 //
 // Positions are the language server's everywhere: { line, ch }, lines from 0,
 // columns in UTF-16 units, which are JavaScript's own string indices.
+
+import { machine, stateOf, diagramState, tallyText, itemLabel, suggestions, STATE_WORD } from "/machine.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
@@ -36,6 +47,21 @@ const ABBREV = {
   t: "▸", mid: "∣", hom: "⟶", "-->": "⟶", functor: "⥤", func: "⥤", iso: "≅", equiv: "≃", "~-": "≃", ">>": "≫", ox: "⊗", otimes: "⊗", oplus: "⊕", L: "Λ", b1: "𝟙",
   wedge: "∧", bigwedge: "⋀", "^^": "⋀", "[[": "⟦", "]]": "⟧",
 };
+
+// `\name` followed by a key that ends it becomes its symbol, as in VS Code.
+// With `atEnd`, a `\name` the text ends with does too: a field is done when it is left.
+function expandAbbrev(ta, atEnd = false) {
+  if (atEnd) {
+    const m = ta.value.match(/\\([^\s\\]+)$/);
+    if (m && ABBREV[m[1]]) ta.value = ta.value.slice(0, m.index) + ABBREV[m[1]];
+    return;
+  }
+  const pos = ta.selectionStart, typed = ta.value[pos - 1];
+  if (typed == null || !/[\s()[\]{},:;]/.test(typed)) return;
+  const m = ta.value.slice(0, pos - 1).match(/\\([^\s\\]+)$/);
+  const sym = m && ABBREV[m[1]];
+  if (sym) ta.setRangeText(sym + (typed === " " ? "" : typed), pos - 1 - m[0].length, pos, "end");
+}
 
 const KEYWORDS = new Set(
   "def theorem lemma example abbrev instance structure class inductive where by fun let have show from at with match do if then else import open namespace section end variable universe in deriving private protected noncomputable simp ring rw exact intro induction cases funext omega linarith simpa using generalizing calc sorry".split(" "),
@@ -72,7 +98,7 @@ function highlight(src) {
     else if (hash) out += span("kw");
     else if (num) out += span("num");
     else if (word) {
-      if (word === "diagram" || (lineStart && (word === "obj" || word === "hom" || word === "comm"))) out += span("dsl");
+      if (word === "diagram" || (lineStart && (word === "obj" || word === "hom" || word === "cell" || word === "comm"))) out += span("dsl");
       else if (KEYWORDS.has(word)) out += span("kw");
       else out += esc(all);
     } else out += esc(all);
@@ -226,13 +252,7 @@ const editor = (() => {
   };
 
   ta.addEventListener("input", () => {
-    // `\name` followed by a key that ends it becomes its symbol, as in VS Code.
-    const pos = ta.selectionStart, typed = ta.value[pos - 1];
-    if (!api.raw && typed != null && /[\s()[\]{},:;]/.test(typed)) {
-      const m = ta.value.slice(0, pos - 1).match(/\\([^\s\\]+)$/);
-      const sym = m && ABBREV[m[1]];
-      if (sym) ta.setRangeText(sym + (typed === " " ? "" : typed), pos - 1 - m[0].length, pos, "end");
-    }
+    if (!api.raw) expandAbbrev(ta);
     changed();
   });
   ta.addEventListener("keydown", (e) => {
@@ -364,7 +384,6 @@ const EXAMPLE = "/examples/fib-plucker.lean", EXAMPLE_NOTES = "/examples/fib-plu
 const STORE = "catpad.code", NOTES = "catpad.notes", OLD_STORE = "diagram-explorer.code";
 
 const state = {
-  ready: false,
   seq: 0,
   checked: null, // the buffer text the messages and diagrams on screen are about
   messages: [],
@@ -374,6 +393,35 @@ const state = {
   cur: [], // [{ d, k }]: what the caret is in
   showTikz: new Set(),
 };
+
+// The page and the server. offline: no socket. starting: connected, and Lean
+// is not up yet (or went down). ready: Lean answers.
+const link = machine("link", "offline", {
+  offline: { OPEN: "starting" },
+  starting: { UP: "ready", CLOSE: "offline" },
+  ready: { DOWN: "starting", CLOSE: "offline" },
+}, () => { paintStatus(); paintTools(); });
+let leanError = null; // why Lean did not start, while the link is `starting`
+
+// The editor and Lean.
+//   clean     what is on screen (messages, diagrams, states) is about the text in the editor
+//   dirty     the text has changed since, and Lean has not been sent it
+//   checking  Lean has it
+//   stopped   Lean gave up on this text: an edit starts again
+// Only a clean pad can be drawn in, because a drawing is written into the
+// ranges Lean reported, and they are ranges of the text it checked.
+const sync = machine("sync", "dirty", {
+  clean: { EDIT: "dirty", RESET: "dirty" },
+  dirty: { EDIT: "dirty", SEND: "checking", RESET: "dirty" },
+  checking: { EDIT: "dirty", SEND: "checking", RESULT: "clean", FAIL: "stopped", RESET: "dirty" },
+  stopped: { EDIT: "dirty", RESET: "dirty" },
+}, () => { paintStatus(); paintTools(); });
+let progress = null; // the line Lean is at, while checking
+
+// A diagram's picture. fresh: it draws the items shown. stale: the items are
+// newer than it, and TeX is at work. broken: TeX could not draw them.
+const cardState = (dg) => (!dg ? "stale" : dg.error ? "broken" : dg.svgKey !== dg.key ? "stale" : "fresh");
+
 const same = (a, b) => a && b && a.d === b.d && a.k === b.k;
 const itemOf = (p) => (p ? state.diagrams[p.d]?.items[p.k] : undefined);
 const inside = (r, p) => r && (p.line > r.line || (p.line === r.line && p.ch >= r.ch)) && (p.line < r.endLine || (p.line === r.endLine && p.ch <= r.endCh));
@@ -427,16 +475,36 @@ function decorateEditor() {
   editor.decorate(marks, bands, gutter, lens);
 }
 
+// The item in diagram `d` that the name at an end of `it` means: an object for an arrow, an arrow for a 2-cell.
+function endOf(d, it, name) {
+  const items = state.diagrams[d]?.items ?? [];
+  const k = it.kind === "cell" ? items.findIndex((x) => x.kind === "hom" && x.name === name) : items.findIndex((x) => x.kind === "obj" && x.id === name);
+  return k < 0 ? null : { d, k };
+}
+
 function decorateDiagrams() {
+  // Where the selected or hovered arrow does not fit, and where it cannot say yet: the ends themselves light up.
+  const clash = [], wanted = [];
+  for (const p of [state.sel, state.hov]) {
+    const it = itemOf(p);
+    if (!it || (it.kind !== "hom" && it.kind !== "cell")) continue;
+    for (const [fit, name] of [[it.srcFit, it.src], [it.tgtFit, it.tgt]]) {
+      const end = fit === "bad" || fit === "open" ? endOf(p.d, it, name) : null;
+      if (end) (fit === "bad" ? clash : wanted).push(end);
+    }
+  }
   document.querySelectorAll("#diagrams .card").forEach((card) => {
     const d = Number(card.dataset.d);
     card.querySelectorAll("[data-k]").forEach((e) => {
       const p = { d, k: Number(e.dataset.k) };
+      const it = itemOf(p);
       e.classList.toggle("sel", same(p, state.sel));
       e.classList.toggle("hov", same(p, state.hov));
       e.classList.toggle("cur", state.cur.some((c) => same(c, p)));
-      e.classList.toggle("bad", itemOf(p)?.ok === false);
-      e.classList.toggle("movable", !!itemOf(p)?.at);
+      for (const st of ["ok", "open", "hole", "mismatch", "error"]) e.classList.toggle("s-" + st, !!it && stateOf(it) === st);
+      e.classList.toggle("clash", clash.some((c) => same(c, p)));
+      e.classList.toggle("wanted", wanted.some((c) => same(c, p)));
+      e.classList.toggle("movable", !!it?.at);
     });
   });
 }
@@ -450,35 +518,113 @@ function select(p, { reveal = true } = {}) {
   inspect();
 }
 
-const KIND = { obj: "object", hom: "arrow", comm: "commuting cell" };
+const KIND = { obj: "object", hom: "arrow", cell: "2-cell", comm: "commuting cell" };
 
+// The inspector: what the selected item is, the state Lean found it in and
+// why, and the fields that change it. A field is a drawing operation like any
+// other: it rewrites the item's line in the buffer, and Lean answers.
 function inspect() {
   const box = $("#inspector");
+  // Not while a field in it is being typed in: the text would go.
+  const typing = document.activeElement;
+  if (box.contains(typing) && typing.matches("input[type=text], input[type=number]") && typing.value !== typing.dataset.was && same(state.sel, box.shown)) return;
+  box.shown = state.sel;
   const it = itemOf(state.sel);
   if (!it) {
-    box.replaceChildren(el("p", "hint", "Click an object, an arrow or a ⟳ in a diagram, or drag an object to move it. Or put the cursor on a definition in the code."));
+    box.replaceChildren(el("p", "hint", "Click an object, an arrow or a ⟳ in a diagram to see what it is bound to and change it. Or put the cursor on a definition in the code."));
     return;
   }
+  const { d, k } = state.sel;
+  const st = stateOf(it);
+  const set = (patch) => draw(d, { op: "set", k, patch });
   const head = el("div");
-  head.append(el("span", "kind" + (it.ok === false ? " bad" : ""), (it.kind === "hom" && it.how ? it.how : KIND[it.kind]) + (it.ok === false ? " · does not typecheck" : "")));
-  if (it.kind === "hom") head.append(el("span", "note", `${it.src} → ${it.tgt}`));
+  head.append(el("span", "kind s-" + st, (it.how && (it.kind === "hom" || it.kind === "cell") ? it.how : KIND[it.kind]) + (st === "ok" ? "" : " · " + STATE_WORD[st])));
+  if (it.kind === "hom") head.append(el("span", "note", `${it.name ? it.name + " : " : ""}${it.src} → ${it.tgt}`));
+  if (it.kind === "cell") head.append(el("span", "note", `${it.src} ⇒ ${it.tgt}`));
   if (it.kind === "obj") head.append(el("span", "note", `named ${it.id} in the diagram`));
-  const sig = el("div", "sig");
-  if (it.kind === "comm") sig.append(el("span", null, it.term + " : "), el("span", "ty", it.type));
-  else sig.append(el("span", null, it.term), el("span", "ty", " : " + it.type));
-  const kids = [head, sig];
-  if (it.doc && it.decl) kids.push(el("div", "doc", it.doc));
-  const links = el("div", "links");
-  if (it.decl) {
-    const b = el("button", null, `${it.const} is defined at line ${it.decl.line + 1}`);
-    b.onclick = () => editor.goto(it.decl.line, it.decl.ch);
-    links.append(b);
-  } else if (it.const) links.append(el("span", "note", `${it.const} comes from the library`));
-  if (it.range) {
-    const b = el("button", null, `bound at line ${it.range.line + 1}`);
-    b.onclick = () => editor.goto(it.range.line, it.range.ch);
-    links.append(b);
+  const kids = [head];
+  if (it.term != null) {
+    const sig = el("div", "sig");
+    if (it.kind === "comm") sig.append(el("span", null, it.term + " : "), el("span", "ty", it.type));
+    else sig.append(el("span", null, it.term), el("span", "ty", " : " + it.type));
+    kids.push(sig);
   }
+  // Why it is in the state it is in. Each end of an arrow is a piece that fits or does not.
+  if (st !== "ok" && it.why) {
+    const why = el("div", "why s-" + st);
+    for (const line of it.why.split("; ")) why.append(el("div", null, line));
+    kids.push(why);
+  }
+  // What the arrows at an unbound thing say it has to be.
+  const fits = st === "hole" || st === "error" ? suggestions(state.diagrams[d].items, k) : [];
+  if (fits.length) {
+    const row = el("div", "fits");
+    row.append(el("span", "note", fits.length > 1 ? "Its arrows disagree about what it is:" : "Its arrows say it is"));
+    for (const f of fits) {
+      const b = el("button", "use", f.term);
+      b.type = "button";
+      b.title = `${itemLabel(state.diagrams[d].items[f.k])} has this as its ${f.side}. Click to bind it.`;
+      b.onclick = () => set({ term: f.term });
+      row.append(b);
+    }
+    kids.push(row);
+  }
+  if (it.doc && it.decl) kids.push(el("div", "doc", it.doc));
+
+  // The fields. Each writes on Enter or when it is left.
+  const form = el("div", "form");
+  const field = (label, value, opts, apply) => {
+    const row = el("label", "field " + (opts.cls ?? ""));
+    const input = el("input");
+    input.type = opts.type ?? "text";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    if (opts.placeholder) input.placeholder = opts.placeholder;
+    if (opts.step) input.step = opts.step;
+    input.value = input.dataset.was = value ?? "";
+    if (opts.math) input.addEventListener("input", () => expandAbbrev(input));
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); input.blur(); } if (e.key === "Escape") { input.value = input.dataset.was; input.blur(); } });
+    input.addEventListener("change", () => {
+      if (opts.math) expandAbbrev(input, true);
+      if (input.value === input.dataset.was) return;
+      const was = input.dataset.was;
+      input.dataset.was = input.value;
+      if (!apply(input.value.trim())) input.value = input.dataset.was = was; // refused: the field says what is true
+    });
+    row.append(el("span", null, label), input);
+    return row;
+  };
+  const source = it.range && state.checked === editor.value ? editor.value.slice(...span(it.range)) : it.term ?? "";
+  form.append(field(it.kind === "comm" ? "Proof" : "Term", source.replace(/\s*\n\s*/g, " "), { math: true, cls: "wide", placeholder: it.kind === "comm" ? "not bound: a proof that this cell commutes" : "not bound: the Lean term this is" }, (v) => set({ term: v })));
+  if (it.kind === "obj") form.append(field("Name", it.id, {}, (v) => set({ name: v })));
+  if (it.kind === "hom") form.append(field("Name", it.name ?? "", { placeholder: "none" }, (v) => set({ name: v || null })));
+  form.append(field("Label", it.tex ?? "", { placeholder: it.kind === "comm" ? "TeX, in place of ⟳" : "TeX, in place of the term" }, (v) => set({ tex: v || null })));
+  if (it.kind === "hom" || it.kind === "cell") {
+    form.append(field("Bend", String(it.bend ?? 0), { type: "number", step: 5, cls: "narrow" }, (v) => set({ bend: Number(v) || 0 })));
+    const tick = (label, on, key) => {
+      const row = el("label", "tick");
+      const c = el("input");
+      c.type = "checkbox";
+      c.checked = !!on;
+      c.onchange = () => { if (!set({ [key]: c.checked })) c.checked = !c.checked; };
+      row.append(c, el("span", null, label));
+      return row;
+    };
+    form.append(tick("label on the other side", it.swap, "swap"), tick("dashed", it.dashed, "dashed"));
+  }
+  kids.push(form);
+
+  const links = el("div", "links");
+  const act = (label, title, fn, cls) => { const b = el("button", cls, label); b.type = "button"; b.title = title; b.onclick = fn; links.append(b); return b; };
+  if (st !== "ok") {
+    const b = act("Ask the agent", agent.why() || "Hand this item to the agent: it keeps the drawing and works on the Lean until the item checks", () => resolve(d, k), "primary");
+    b.disabled = !agent.canAsk();
+  }
+  if (it.kind === "hom" && it.src !== it.tgt) act("Reverse", "Turn the arrow round", () => set({ src: it.tgt, tgt: it.src }));
+  if (it.decl) act(`${it.const} is defined at line ${it.decl.line + 1}`, "Go to the definition", () => editor.goto(it.decl.line, it.decl.ch));
+  else if (it.const) links.append(el("span", "note", `${it.const} comes from the library`));
+  if (it.item) act(`line ${it.item.line + 1}`, "Go to this item's line in the code", () => editor.goto(it.item.line, (it.range ?? it.item).ch));
+  act("Delete", "Take this out of the diagram, with whatever is drawn on it (Delete key)", () => draw(d, { op: "delete", k }), "danger");
   kids.push(links);
   box.replaceChildren(...kids);
 }
@@ -540,59 +686,204 @@ function wire(card, dg) {
   }
 }
 
-// Diagram → code, as an edit: dragging an object or a cell rewrites its
-// `(row, column)` in the buffer, and Lean and TeX draw the diagram again.
-let drag = null;
+// ---------- drawing: diagram → code ----------
+//
+// Every change made in the diagram pane is an operation sent to the server
+// (`draw`), which writes it into the buffer. The page never edits a picture or
+// the diagram's lines itself, so drawing and typing reach Lean by one road.
+
+// Whether the pad can be drawn in now, and if not, why not.
+const whyNotDraw = () =>
+  !link.is("ready") ? (link.is("offline") ? "Not connected to the server." : "Lean is starting.")
+  : agent.busy() ? "The agent is working on the buffer. Stop it first, or wait."
+  : !sync.is("clean") ? (sync.is("stopped") ? "Lean stopped on this buffer. Edit the code to check it again." : "Lean is still checking the code. The diagram can be changed when it has caught up.")
+  : "";
+
+const drawNote = (() => {
+  let timer;
+  return (text) => {
+    const n = $("#draw-note");
+    n.textContent = text;
+    n.hidden = !text;
+    clearTimeout(timer);
+    if (text) timer = setTimeout(() => { n.hidden = true; }, 5000);
+  };
+})();
+
+// What to select once Lean has checked the buffer a drawing went into.
+let focusNext = null;
+
+// Asks for one operation on diagram `d`. Returns whether it was sent.
+function draw(d, op) {
+  const why = whyNotDraw();
+  if (why) { drawNote(why); return false; }
+  drawNote("");
+  send({ type: "draw", code: editor.value, d, op });
+  return true;
+}
+
+// Hands a diagram, or one item of it, to the agent (agent/resolve.md on the server).
+function resolve(d, k = null) {
+  if (!agent.canAsk()) return drawNote(agent.why());
+  if (!sync.is("clean")) return drawNote("Lean is still checking the code. Ask when it has caught up.");
+  send({ type: "resolve", d, ...(k != null && { k }) });
+}
+
+// The tool: what a press in a diagram means.
+const TOOLS = {
+  move: { label: "Select", hint: "Click to select. Drag an object or a ⟳ to move it." },
+  obj: { label: "Object", hint: "Click an empty place in a diagram to put an object there." },
+  hom: { label: "Arrow", hint: "Drag from one object to another to draw an arrow." },
+  cell: { label: "2-cell", hint: "Drag from one arrow to another to draw a 2-cell between them." },
+  comm: { label: "Commutes", hint: "Click inside a cell to mark it as commuting." },
+};
+const tool = machine("tool", "move", Object.fromEntries(Object.keys(TOOLS).map((a) => [a, Object.fromEntries(Object.keys(TOOLS).map((b) => [b, b]))])), () => paintTools());
+
+function paintTools() {
+  const why = whyNotDraw();
+  for (const b of document.querySelectorAll("#tools [data-tool]")) {
+    b.classList.toggle("on", tool.is(b.dataset.tool));
+    b.setAttribute("aria-pressed", String(tool.is(b.dataset.tool)));
+  }
+  $("#tool-hint").textContent = why && !tool.is("move") ? why : TOOLS[tool.state].hint;
+  $("#new-diagram").disabled = !!why;
+  $("#new-diagram").title = why || "Start an empty diagram at the end of the buffer";
+  const host = $("#diagrams");
+  for (const name of Object.keys(TOOLS)) host.classList.toggle("tool-" + name, tool.is(name));
+  host.classList.toggle("locked", !!why);
+}
+
+// The pointer on a diagram: idle, then armed when the button goes down on
+// something the tool can act on, then moving (an item follows the pointer) or
+// linking (a line follows it, from the item it started on), then idle again.
+const gesture = machine("gesture", "idle", {
+  idle: { DOWN: "armed" },
+  armed: { MOVE: "moving", LINK: "linking", UP: "idle", CANCEL: "idle" },
+  moving: { UP: "idle", CANCEL: "idle" },
+  linking: { UP: "idle", CANCEL: "idle" },
+});
+let held = null; // what the gesture is holding, while it is not idle
 let suppressClick = false;
 
-function dragStart(e, d, card) {
+const NS = "http://www.w3.org/2000/svg";
+// CSS pixels per TeX point in a card's picture.
+const scaleOf = (svg) => svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
+// The middle of what draws item `k`, on screen.
+function centreOf(card, k) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const e of card.querySelectorAll(`svg [data-k="${k}"]:not(.hit):not(.halo)`)) {
+    const r = e.getBoundingClientRect();
+    if (!r.width && !r.height) continue;
+    x0 = Math.min(x0, r.left); y0 = Math.min(y0, r.top); x1 = Math.max(x1, r.right); y1 = Math.max(y1, r.bottom);
+  }
+  return x0 === Infinity ? null : { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+}
+// The item of this card under a point of the screen, if it is of the kind wanted.
+function itemUnder(card, d, x, y, kind) {
+  for (const e of document.elementsFromPoint(x, y)) {
+    const t = e.closest?.("[data-k]");
+    if (!t || !card.contains(t)) continue;
+    const k = Number(t.dataset.k);
+    if (state.diagrams[d]?.items[k]?.kind === kind) return k;
+  }
+  return null;
+}
+// Where a point of the screen is on the diagram's grid: (row, column). The
+// grid is found from an object that is drawn, since its place is known. With
+// none there is no grid yet, and the first object makes it.
+function gridAt(card, dg, x, y, step) {
+  const svg = $("svg", card);
+  const k0 = dg.items.findIndex((it, k) => it.kind === "obj" && it.at && centreOf(card, k));
+  if (!svg || k0 < 0) return { row: 0, col: 0 };
+  const c = centreOf(card, k0), px = scaleOf(svg), it = dg.items[k0];
+  const snap = (v) => Number((Math.round(v / step) * step).toFixed(2)) + 0;
+  return { row: snap(it.row + (y - c.y) / px / dg.unit.y), col: snap(it.col + (x - c.x) / px / dg.unit.x) };
+}
+
+function pointerDown(e, d, card) {
   suppressClick = false;
+  if (e.button !== 0 || !gesture.is("idle") || !tool.is("move", "hom", "cell")) return;
   const t = e.target.closest("[data-k]");
   const dg = state.diagrams[d];
-  // Only when what is on screen is about the text in the editor: the ranges
-  // an edit goes to are the ones Lean reported for the buffer it last checked.
-  if (!t || e.button !== 0 || !dg || dg.svgKey !== dg.key || state.checked !== editor.value) return;
+  // Only in a picture that draws the text in the editor: an operation is
+  // written into the ranges Lean reported for the buffer it last checked.
+  if (!t || !dg || cardState(dg) !== "fresh" || whyNotDraw()) return;
   const k = Number(t.dataset.k), it = dg.items[k];
-  if (!it?.at) return;
+  const mode = tool.is("move") ? (it?.at ? "move" : null) : it?.kind === (tool.is("hom") ? "obj" : "hom") ? "link" : null;
+  if (!mode || !gesture.send("DOWN")) return;
   const svg = $("svg", card);
-  drag = { d, k, it, x: e.clientX, y: e.clientY, moved: false, id: e.pointerId, els: [...card.querySelectorAll(`[data-k="${k}"]`)], px: svg.getBoundingClientRect().width / svg.viewBox.baseVal.width, unit: dg.unit };
+  held = { mode, d, k, it, card, x: e.clientX, y: e.clientY, id: e.pointerId, far: 0, els: [...card.querySelectorAll(`[data-k="${k}"]`)], px: scaleOf(svg), unit: dg.unit, target: null };
 }
 
-function dragMove(e, pic) {
-  if (!drag || e.pointerId !== drag.id) return;
-  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-  if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-  if (!drag.moved) { drag.moved = true; pic.setPointerCapture(e.pointerId); pic.classList.add("dragging"); }
-  for (const x of drag.els) x.style.transform = `translate(${dx / drag.px}px, ${dy / drag.px}px)`;
-}
-
-function dragEnd(e, pic) {
-  if (!drag || e.pointerId !== drag.id) return;
-  const g = drag;
-  drag = null;
-  pic.classList.remove("dragging");
-  if (!g.moved) return;
-  suppressClick = true;
-  const snap = (v) => { const r = Math.round(v * 20) / 20; return String(Object.is(r, -0) ? 0 : Number(r.toFixed(2))); };
-  const row = snap(g.it.row + (e.clientY - g.y) / g.px / g.unit.y);
-  const col = snap(g.it.col + (e.clientX - g.x) / g.px / g.unit.x);
-  if (e.type === "pointercancel" || (Number(row) === g.it.row && Number(col) === g.it.col)) {
-    for (const x of g.els) x.style.transform = "";
-    return;
+function pointerMove(e, pic) {
+  const g = held;
+  if (!g || e.pointerId !== g.id) return;
+  const dx = e.clientX - g.x, dy = e.clientY - g.y;
+  g.far = Math.max(g.far, Math.hypot(dx, dy));
+  if (gesture.is("armed")) {
+    if (g.far < 4) return;
+    gesture.send(g.mode === "move" ? "MOVE" : "LINK");
+    pic.setPointerCapture(e.pointerId);
+    pic.classList.add(g.mode === "move" ? "dragging" : "linking");
+    if (g.mode === "link") {
+      const svg = $("svg", g.card), vb = svg.viewBox.baseVal, box = svg.getBoundingClientRect(), c = centreOf(g.card, g.k) ?? { x: g.x, y: g.y };
+      g.at = (x, y) => [(x - box.left) / g.px + vb.x, (y - box.top) / g.px + vb.y];
+      g.line = document.createElementNS(NS, "line");
+      g.line.setAttribute("class", "rubber");
+      const [x1, y1] = g.at(c.x, c.y);
+      g.line.setAttribute("x1", x1); g.line.setAttribute("y1", y1);
+      svg.append(g.line);
+    }
   }
-  const [from, to] = span(g.it.at);
-  const caret = editor.caret();
-  editor.replace(from, to, `(${row}, ${col})`);
-  editor.ta.setSelectionRange(caret, caret);
-  state.sel = { d: g.d, k: g.k };
-  check(); // no need to wait for the typing pause
+  if (gesture.is("moving")) for (const x of g.els) x.style.transform = `translate(${dx / g.px}px, ${dy / g.px}px)`;
+  if (gesture.is("linking")) {
+    const [x2, y2] = g.at(e.clientX, e.clientY);
+    g.line.setAttribute("x2", x2); g.line.setAttribute("y2", y2);
+    const k = itemUnder(g.card, g.d, e.clientX, e.clientY, g.it.kind);
+    if (k !== g.target) {
+      g.card.querySelectorAll(".target").forEach((x) => x.classList.remove("target"));
+      g.target = k;
+      if (k != null) g.card.querySelectorAll(`[data-k="${k}"]`).forEach((x) => x.classList.add("target"));
+    }
+  }
+}
+
+function pointerUp(e, pic) {
+  const g = held;
+  if (!g || e.pointerId !== g.id) return;
+  const was = gesture.state;
+  gesture.send(e.type === "pointercancel" ? "CANCEL" : "UP");
+  held = null;
+  pic.classList.remove("dragging", "linking");
+  g.line?.remove();
+  g.card.querySelectorAll(".target").forEach((x) => x.classList.remove("target"));
+  if (was === "armed") return; // a click: the click handler selects
+  suppressClick = true;
+  const back = () => { for (const x of g.els) x.style.transform = ""; };
+  if (e.type === "pointercancel") return back();
+  if (was === "moving") {
+    const snap = (v) => Number((Math.round(v * 20) / 20).toFixed(2)) + 0;
+    const row = snap(g.it.row + (e.clientY - g.y) / g.px / g.unit.y);
+    const col = snap(g.it.col + (e.clientX - g.x) / g.px / g.unit.x);
+    // The item stays where it was dropped until the new picture arrives. If nothing is to change, it goes back.
+    if ((row === g.it.row && col === g.it.col) || !draw(g.d, { op: "set", k: g.k, patch: { row, col } })) back();
+  } else if (was === "linking") {
+    const to = g.target;
+    if (to == null) return;
+    const dg = state.diagrams[g.d];
+    if (g.it.kind === "obj") {
+      // Back on the object it left is a loop, when the pointer really went somewhere.
+      if (to === g.k && g.far < 40) return;
+      draw(g.d, { op: "add", item: { kind: "hom", src: g.it.id, tgt: dg.items[to].id } });
+    } else if (to !== g.k) draw(g.d, { op: "add", item: { kind: "cell", src: g.k, tgt: to } });
+  }
 }
 
 function renderDiagrams() {
   const host = $("#diagrams");
   const old = new Map([...host.querySelectorAll(".card")].map((c) => [Number(c.dataset.d), c]));
   if (!state.diagrams.length) {
-    host.replaceChildren(el("div", "empty", state.ready ? "No diagram in this buffer yet. Write one with the `diagram` command." : "Waiting for Lean."));
+    host.replaceChildren(el("div", "empty", link.is("ready") ? "No diagram in this buffer yet. Press “New diagram” and draw one, or write one with the `diagram` command." : "Waiting for Lean."));
     return;
   }
   const cards = state.diagrams.map((dg, d) => {
@@ -602,19 +893,49 @@ function renderDiagrams() {
       card.dataset.d = d;
       const h = el("h2");
       const t = el("span", "t");
-      t.title = "Show this diagram in the code";
+      t.title = "Click to show this diagram in the code. Double-click to change its title.";
       t.onclick = () => editor.goto(state.diagrams[d].range.line, 0);
+      t.ondblclick = () => {
+        const input = el("input", "retitle");
+        input.value = state.diagrams[d].title;
+        input.maxLength = 120;
+        input.setAttribute("aria-label", "Diagram title");
+        let over = false;
+        const end = (keep) => {
+          if (over) return;
+          over = true;
+          const title = input.value.trim();
+          input.replaceWith(t);
+          if (keep && title && title !== state.diagrams[d].title) draw(d, { op: "title", title });
+        };
+        input.onkeydown = (e) => { if (e.key === "Enter") end(true); if (e.key === "Escape") end(false); };
+        input.onblur = () => end(true);
+        t.replaceWith(input);
+        input.focus();
+        input.select();
+      };
+      const st = el("span", "st");
+      const ask = el("button", "ask", "Ask the agent");
+      ask.type = "button";
+      ask.onclick = () => resolve(d);
       const b = el("button", null, "TikZ");
       b.onclick = () => { state.showTikz.has(d) ? state.showTikz.delete(d) : state.showTikz.add(d); renderDiagrams(); };
-      h.append(t, b);
+      h.append(t, st, ask, b);
       const pic = el("div", "pic");
       pic.addEventListener("click", (e) => {
         if (suppressClick) return void (suppressClick = false);
         const t = e.target.closest("[data-k]");
+        const dg = state.diagrams[d];
+        // On an empty place, the object and ⟳ tools put one there.
+        if (!t && tool.is("obj", "comm") && dg) {
+          if (cardState(dg) !== "fresh") return drawNote("This picture is being drawn again. Try in a moment.");
+          const at = gridAt(card, dg, e.clientX, e.clientY, tool.is("obj") ? 0.25 : 0.05);
+          return void draw(d, { op: "add", item: { kind: tool.state, ...at } });
+        }
         select(t ? { d, k: Number(t.dataset.k) } : null);
       });
       pic.addEventListener("mouseover", (e) => {
-        if (drag) return;
+        if (!gesture.is("idle")) return;
         const t = e.target.closest("[data-k]");
         const p = t ? { d, k: Number(t.dataset.k) } : null;
         if (same(p, state.hov) || (!p && !state.hov)) return;
@@ -623,13 +944,23 @@ function renderDiagrams() {
         decorateDiagrams();
       });
       pic.addEventListener("mouseleave", () => { state.hov = null; decorateEditor(); decorateDiagrams(); });
-      pic.addEventListener("pointerdown", (e) => dragStart(e, d, card));
-      pic.addEventListener("pointermove", (e) => dragMove(e, pic));
-      pic.addEventListener("pointerup", (e) => dragEnd(e, pic));
-      pic.addEventListener("pointercancel", (e) => dragEnd(e, pic));
+      pic.addEventListener("pointerdown", (e) => pointerDown(e, d, card));
+      pic.addEventListener("pointermove", (e) => pointerMove(e, pic));
+      pic.addEventListener("pointerup", (e) => pointerUp(e, pic));
+      pic.addEventListener("pointercancel", (e) => pointerUp(e, pic));
       card.append(h, pic);
     }
-    $(".t", card).textContent = dg.title;
+    if ($(".t", card)) $(".t", card).textContent = dg.title;
+    // The state of the diagram as a whole, and the way to hand it to the agent while it is not checked.
+    const whole = diagramState(dg.items);
+    const st = $(".st", card);
+    st.className = "st d-" + whole;
+    st.textContent = whole === "checked" ? "checked" : whole === "empty" ? "empty" : `${whole} · ${tallyText(dg.items.filter((it) => stateOf(it) !== "ok"))}`;
+    st.title = { checked: "Every item is bound to a Lean term that fits where it is drawn.", empty: "Nothing drawn yet. Pick the Object tool and click in the card.", sketch: "Some items are drawn and not bound to Lean terms yet. Nothing contradicts anything.", clash: "At least one item does not fit where it is drawn, or does not elaborate." }[whole];
+    const ask = $(".ask", card);
+    ask.hidden = whole !== "sketch" && whole !== "clash";
+    ask.disabled = !agent.canAsk();
+    ask.title = agent.why() || "Hand this diagram to the agent: it keeps the drawing as it is and works on the Lean until the items check";
     const pic = $(".pic", card);
     if (dg.error) {
       pic.replaceChildren(el("div", "texerr", "TeX could not draw this:\n" + dg.error));
@@ -639,7 +970,7 @@ function renderDiagrams() {
       card.dataset.key = dg.svgKey;
       host.contains(card) ? wire(card, dg) : queueMicrotask(() => wire(card, dg));
     }
-    card.classList.toggle("stale", !dg.error && dg.svgKey !== dg.key);
+    card.classList.toggle("stale", cardState(dg) === "stale");
     $("pre.tikz", card)?.remove();
     if (state.showTikz.has(d)) card.append(el("pre", "tikz", dg.tikz));
     return card;
@@ -647,6 +978,22 @@ function renderDiagrams() {
   host.replaceChildren(...cards);
   queueMicrotask(decorateDiagrams);
 }
+
+// The tools, and the keys that go with drawing.
+for (const [name, t] of Object.entries(TOOLS)) {
+  const b = el("button", null, t.label);
+  b.type = "button";
+  b.dataset.tool = name;
+  b.title = t.hint;
+  b.onclick = () => tool.send(name);
+  $("#tools .set").append(b);
+}
+$("#new-diagram").onclick = () => draw(0, { op: "new" });
+document.addEventListener("keydown", (e) => {
+  if (e.target.closest?.("input, textarea, [contenteditable]")) return;
+  if (e.key === "Escape" && !tool.is("move")) tool.send("move");
+  if ((e.key === "Delete" || e.key === "Backspace") && itemOf(state.sel)) { e.preventDefault(); draw(state.sel.d, { op: "delete", k: state.sel.k }); }
+});
 
 function renderMessages() {
   const host = $("#messages");
@@ -702,6 +1049,21 @@ function status(text, cls = "") {
   const s = $("#status");
   s.textContent = text;
   s.className = "pill " + cls;
+}
+
+// The pill in the header: where the link and the sync are, in words.
+function paintStatus() {
+  if (link.is("offline")) return status("server is gone, retrying", "bad");
+  if (link.is("starting")) return leanError ? status("Lean did not start: " + leanError.split("\n")[0], "bad") : status("Lean is starting", "busy");
+  if (sync.is("stopped")) return status("Lean stopped", "bad");
+  if (sync.is("checking")) return status(progress == null ? "checking" : `checking · line ${progress + 1}`, "busy");
+  if (sync.is("dirty")) return; // for the moment of a typing pause: what it says is still the last thing known
+  const errors = state.messages.filter((x) => x.severity === "error").length;
+  // No errors is not the same as checked: a sketch has items Lean could not check yet.
+  const open = state.diagrams.flatMap((dg) => dg.items).filter((it) => ["hole", "open"].includes(stateOf(it)));
+  const ms = state.ms ?? 0;
+  if (errors) return status(`${errors} error${errors > 1 ? "s" : ""}`, "bad");
+  status(`checked in ${ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s"}${open.length ? ` · ${tallyText(open)}` : ""}`, open.length ? "busy" : "good");
 }
 
 // ---------- hover, goal, completion: the language server's, passed through ----------
@@ -763,7 +1125,7 @@ const tip = (() => {
   editor.box.addEventListener("mousemove", (e) => {
     if (at && Math.hypot(e.clientX - at.x, e.clientY - at.y) < 12) return;
     hide();
-    if (e.buttons || !state.ready) return;
+    if (e.buttons || !link.is("ready")) return;
     const { clientX: x, clientY: y } = e;
     timer = setTimeout(() => {
       const o = editor.offsetAt(x, y);
@@ -791,7 +1153,7 @@ const goal = (() => {
   return {
     ask() {
       clearTimeout(timer);
-      timer = setTimeout(() => state.ready && send({ type: "goal", id: ++id, ...editor.cursor() }), 120);
+      timer = setTimeout(() => link.is("ready") && send({ type: "goal", id: ++id, ...editor.cursor() }), 120);
     },
     show(m) {
       if (m.id !== id) return;
@@ -841,7 +1203,7 @@ const complete = (() => {
     const { o, word, prefix } = typed();
     if (!force && prefix.length < 2 && !(word.endsWith(".") && word.length > 1)) return close();
     timer = setTimeout(() => {
-      if (!state.ready) return;
+      if (!link.is("ready")) return;
       check(); // Lean must have this text before it can complete in it
       from = o - prefix.length;
       send({ type: "complete", id: ++id, ...editor.position(o), prefix });
@@ -1028,6 +1390,9 @@ const agent = (() => {
     $("#agent-pill").hidden = !b;
     refresh();
     renderMessages(); // the fix buttons
+    paintTools(); // nobody draws while the agent writes
+    if (state.diagrams.length) renderDiagrams(); // the "Ask the agent" buttons
+    inspect();
   }
 
   // ---- what can be sent, and the buttons that say so ----
@@ -1135,12 +1500,14 @@ const agent = (() => {
       if (!c) { info = null; busy = false; $("#agent-pill").hidden = true; }
       refresh();
       renderMessages();
+      if (state.diagrams.length) renderDiagrams();
     },
   };
 })();
 
-// The agent wrote the buffer: in as an edit the user can undo, the changed
-// lines lit up, and checked at once rather than after the typing pause.
+// The buffer was written somewhere else (by the agent, or by a drawing in the
+// diagram pane): in as an edit the user can undo, the changed lines lit up,
+// and checked at once rather than after the typing pause.
 function applyBuffer(code, { flash = true } = {}) {
   const changed = editor.swap(code);
   if (!changed) return;
@@ -1233,7 +1600,7 @@ const hist = (() => {
     for (const c of commits) if (!lane.has(c.branch)) lane.set(c.branch, lane.size);
     const color = (name) => `var(${COLORS[(lane.get(name) ?? 0) % COLORS.length]})`;
     renderBranches(color);
-    if (!commits.length) return list.replaceChildren(el("p", "hint", "No commits yet. The pad commits itself when the agent finishes a turn, and when you stop editing for a while."));
+    if (!commits.length) return list.replaceChildren(el("p", "hint", "No commits yet. The pad commits itself when the agent finishes a turn, when you draw in a diagram, and when you stop editing for a while."));
     const row = new Map(commits.map((c, i) => [c.id, i]));
     const tips = new Map();
     for (const b of branches) tips.set(b.tip, [...(tips.get(b.tip) ?? []), b.name]);
@@ -1259,7 +1626,7 @@ const hist = (() => {
       for (const name of tips.get(c.id) ?? []) { const t = el("span", "ref", name); t.style.setProperty("--c", color(name)); top.append(t); }
       if (c.id === head) top.append(el("span", "ref here", "HEAD"));
       top.append(el("span", "what", c.message));
-      r.append(top, el("span", "meta", `${c.id.slice(0, 7)} · ${ago(c.at)} · ${c.kind === "agent" ? "agent turn" : c.kind === "manual" ? "committed by hand" : "edit"}`));
+      r.append(top, el("span", "meta", `${c.id.slice(0, 7)} · ${ago(c.at)} · ${{ agent: "agent turn", manual: "committed by hand", diagram: "drawn in the diagram" }[c.kind] ?? "edit"}`));
       r.title = `${c.message}\n${new Date(c.at).toLocaleString()} · on ${c.branch}\n${c.id === head ? "The pad is at this commit. Click to put it back exactly." : "Click to go here: the notes, the Lean, the conversation and the diagrams of this commit, and the agent with the context it had then."}`;
       r.onclick = () => checkout(c.id);
       return r;
@@ -1384,11 +1751,12 @@ const send = (m) => ws?.readyState === 1 && ws.send(JSON.stringify(m));
 
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
-  ws.onopen = () => { agent.connected(true); notes.push(); };
+  ws.onopen = () => { link.send("OPEN"); agent.connected(true); notes.push(); };
   ws.onmessage = (e) => receive(JSON.parse(e.data));
-  ws.onclose = () => { status("server is gone, retrying", "bad"); state.ready = false; agent.connected(false); setTimeout(connect, 1500); };
+  ws.onclose = () => { link.send("CLOSE"); sync.send("RESET"); agent.connected(false); setTimeout(connect, 1500); };
 }
 
+// The server said Lean's state changed. Ask until Lean is up, then send it the buffer.
 let waiting = false;
 async function waitForLean() {
   if (waiting) return;
@@ -1397,10 +1765,11 @@ async function waitForLean() {
     for (;;) {
       try {
         const s = await (await fetch("/api/status")).json();
-        if (s.error) return status("Lean did not start: " + s.error.split("\n")[0], "bad");
-        if (s.ready) { state.ready = true; sent = null; return check(); }
+        leanError = s.error ?? null;
+        if (s.error) return paintStatus();
+        if (s.ready) { link.send("UP"); sync.send("RESET"); return check(); }
       } catch {}
-      status("Lean is starting", "busy");
+      paintStatus();
       await new Promise((r) => setTimeout(r, 1000));
     }
   } finally {
@@ -1408,44 +1777,56 @@ async function waitForLean() {
   }
 }
 
+// Sends the editor's text to Lean, unless Lean has it or has answered for it.
 let timer, sent = null;
 function check() {
   clearTimeout(timer);
-  if (!state.ready || ws.readyState !== 1 || sent === editor.value) return;
+  if (!link.is("ready") || ws.readyState !== 1 || !sync.is("dirty")) return;
   sent = editor.value;
-  status("checking", "busy");
+  progress = null;
+  sync.send("SEND");
   send({ type: "check", seq: ++state.seq, code: sent });
 }
 
 function receive(m) {
-  if (m.type === "status") { state.ready = false; return void waitForLean(); }
+  if (m.type === "status") { link.send("DOWN"); return void waitForLean(); }
   if (m.type === "hover") return tip.show(m);
   if (m.type === "goal") return goal.show(m);
   if (m.type === "complete") return complete.show(m);
   // The agent's messages are about the conversation, not about one buffer: no seq.
   if (m.type === "hello") return agent.hello(m);
   if (m.type === "agent") return agent.event(m.ev);
-  if (m.type === "buffer") return applyBuffer(m.code);
+  if (m.type === "buffer") { focusNext = m.focus ?? null; return applyBuffer(m.code); }
+  if (m.type === "draw-note") return drawNote(m.text);
   if (m.type === "history") return hist.set(m);
   if (m.type === "history-note") return hist.say(m.text);
   if (m.type === "restore") return restore(m);
   if (m.seq !== state.seq) return; // about an older buffer
-  if (m.type === "progress") return status(`checking · line ${m.line + 1}`, "busy");
+  if (m.type === "progress") { progress = m.line; return paintStatus(); }
   if (m.type === "lean") {
     state.checked = sent;
     state.messages = m.messages;
+    state.ms = m.ms;
     // Keep the picture that is on screen until its replacement arrives.
     state.diagrams = m.diagrams.map((dg, d) => ({ ...dg, svg: state.diagrams[d]?.svg, svgKey: state.diagrams[d]?.svgKey }));
-    const errors = m.messages.filter((x) => x.severity === "error").length;
-    if (m.failed) { status("Lean stopped", "bad"); sent = null; }
-    else status(errors ? `${errors} error${errors > 1 ? "s" : ""}` : `checked in ${m.ms < 1000 ? m.ms + " ms" : (m.ms / 1000).toFixed(1) + " s"}`, errors ? "bad" : "good");
+    // Typed since it was sent: the answer is shown, and the sync stays dirty.
+    if (m.failed) sync.send("FAIL");
+    else if (sent === editor.value) sync.send("RESULT");
+    // What was just drawn is what is selected, so its fields are there to fill in.
+    const focus = focusNext;
+    if (focus && sync.is("clean")) {
+      focusNext = null;
+      state.sel = focus.k == null ? null : { d: focus.d, k: focus.k };
+    }
     if (state.sel && !itemOf(state.sel)) state.sel = null;
     state.cur = hitsAt(editor.cursor());
     renderMessages();
     renderDiagrams();
     decorateEditor();
     inspect();
+    paintStatus();
     goal.ask();
+    if (focus && focus.k == null) document.querySelector(`#diagrams .card[data-d="${focus.d}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   } else if (m.type === "svg") {
     const dg = state.diagrams[m.index];
     if (!dg || dg.key !== m.key) return;
@@ -1460,6 +1841,7 @@ function receive(m) {
 editor.on(
   (v) => {
     store.set(STORE, v);
+    sync.send("EDIT");
     clearTimeout(timer);
     timer = setTimeout(check, 250);
   },
@@ -1492,5 +1874,6 @@ $("#reset").onclick = async () => {
   editor.set(code ?? (await example(EXAMPLE)));
   renderDiagrams();
   inspect();
+  paintTools();
   connect();
 })();

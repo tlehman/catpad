@@ -16,6 +16,7 @@
 import { spawn, type Subprocess } from "bun";
 import { mkdirSync, readFileSync } from "fs";
 import { join } from "path";
+import { machine } from "./web/machine.js";
 
 export type AgentEvent =
   | { kind: "user"; text: string }
@@ -135,6 +136,16 @@ export function summarizeResult(text: string): string {
   return clip(text.split("\n").find((l) => l.trim()) ?? "", 140);
 }
 
+// A request the server fills in and sends on the user's behalf: agent/<name>.md,
+// with {{placeholders}}. Read each time, so editing the file changes the next request.
+export function readTemplate(name: string): string {
+  try {
+    return readFileSync(join(import.meta.dir, "agent", `${name}.md`), "utf8");
+  } catch {
+    return "The diagram \"{{title}}\" (lines {{from}}-{{to}}) has items that do not check yet:\n{{items}}\n\nMake them check by editing the Lean and the terms they are bound to. Keep every item, its name and its position.";
+  }
+}
+
 export function readPrompt(): string {
   try {
     return readFileSync(join(import.meta.dir, "agent/prompt.md"), "utf8");
@@ -189,10 +200,17 @@ function transcript(log: AgentEvent[], max = 24000): string | null {
 
 export class Agent {
   info: AgentInfo;
-  busy = false;
   log: AgentEvent[] = [];
   private backend: Backend | null;
   private ctl: AbortController | null = null;
+  // A turn: idle → running → idle, by way of `stopping` when the user stops
+  // it. Only an idle agent takes a message, and the pad commits only then.
+  private turn = machine("turn", "idle", {
+    idle: { SEND: "running" },
+    running: { STOP: "stopping", END: "idle" },
+    stopping: { END: "idle" },
+  });
+  get busy(): boolean { return !this.turn.is("idle"); }
   // After a restore the backend has to pick the conversation up where the
   // restored log ends. `exact`: it was given its own state of that moment and
   // goes on from there. `primer`: it has no such state (or `exact` failed), so
@@ -216,13 +234,15 @@ export class Agent {
   };
 
   // Returns an error to give the sender alone, or null when the turn started.
-  send(text: string, selection: Selection | null): string | null {
+  // `shown` is what the conversation shows for the message, when the message
+  // itself is a long request catpad wrote on the user's behalf.
+  send(text: string, selection: Selection | null, shown?: string): string | null {
     if (!this.backend) return this.info.hint ?? "No agent is configured.";
     if (this.busy) return "The agent is still working on the last message. Stop it first, or wait.";
     if (!text.trim()) return "Empty message.";
-    this.busy = true;
+    this.turn.send("SEND");
     const ctl = (this.ctl = new AbortController());
-    this.emit({ kind: "user", text });
+    this.emit({ kind: "user", text: shown ?? text });
     this.emit({ kind: "start" });
     // The log up to this turn, for the fallback below.
     const before = this.log.slice(0, -2);
@@ -251,7 +271,7 @@ export class Agent {
       }
       if (ctl.signal.aborted) this.emit({ kind: "error", text: "Stopped." });
       this.ctl = null;
-      this.busy = false;
+      this.turn.send("END");
       try { this.o.onTurnEnd?.(); } catch {}
       this.emit({ kind: "done" });
       try { this.o.onIdle?.(); } catch {}
@@ -272,17 +292,17 @@ export class Agent {
   // backend, an old commit) it starts afresh and is told the log as text with
   // the next message. Nothing is broadcast: the caller tells the pages.
   restore(log: AgentEvent[], state?: any) {
-    this.ctl?.abort();
+    this.stop();
     this.backend?.reset();
     this.log = log.map((ev) => ({ ...ev }));
     this.exact = !!this.backend && state?.backend === this.info.backend && this.backend.load(state.data);
     this.primer = this.exact ? null : transcript(this.log);
   }
 
-  stop() { this.ctl?.abort(); }
+  stop() { if (this.turn.send("STOP")) this.ctl?.abort(); }
 
   reset() {
-    this.ctl?.abort();
+    this.stop();
     this.backend?.reset();
     this.primer = null;
     this.exact = false;
