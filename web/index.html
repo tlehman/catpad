@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="darkreader-lock">
 <title>catpad</title>
+<link rel="stylesheet" href="/vendor/katex/katex.min.css">
 <link rel="stylesheet" href="/style.css">
+<script defer src="/vendor/katex/katex.min.js"></script>
 </head>
 <body>
 <header>
@@ -14,6 +16,7 @@
   <span class="sub">category theory notepad</span>
   <span class="grow"></span>
   <span id="agent-pill" class="pill busy" hidden>agent working</span>
+  <button id="history-btn" type="button" aria-expanded="false" title="Commits of the whole pad: the notes, the Lean, the conversation and the diagrams together">History</button>
   <button id="reset" type="button" title="Throw away your notes and your Lean edits and load the example again">Reset to example</button>
   <span id="status" class="pill">connecting</span>
 </header>
@@ -47,6 +50,7 @@
           <div class="bands" aria-hidden="true"></div>
           <div class="flashes" aria-hidden="true"></div>
           <pre class="marks" aria-hidden="true"></pre>
+          <div class="math" aria-hidden="true"></div>
           <pre class="hl" aria-hidden="true"></pre>
           <textarea spellcheck="false" autocapitalize="none" autocomplete="off" autocorrect="off" aria-label="Lean source"></textarea>
         </div>
@@ -61,6 +65,16 @@
     <div id="inspector"><p class="hint">Click an object, an arrow or a ⟳ in a diagram. Or put the cursor on a definition in the code.</p></div>
   </section>
 </main>
+<aside id="history" hidden aria-label="History">
+  <div class="pane-head"><span class="label">History</span><span class="note">notes, Lean, conversation and diagrams, committed together</span></div>
+  <form id="commit-form">
+    <input id="commit-msg" type="text" maxlength="200" autocomplete="off" aria-label="Commit message" placeholder="Commit message (optional)">
+    <button type="submit" class="primary" title="Commit the pad as it is now">Commit</button>
+  </form>
+  <div id="branches" hidden></div>
+  <div id="history-note" hidden></div>
+  <div id="commits"></div>
+</aside>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

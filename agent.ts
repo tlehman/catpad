@@ -152,6 +152,11 @@ interface Backend {
   // Runs one user turn to the end, emitting text and tool events. Throws on failure.
   run(message: string, emit: Emit, signal: AbortSignal): Promise<void>;
   reset(): void;
+  // What it takes to have this conversation again exactly as it is now, as
+  // JSON, or null when there is no conversation. `load` takes one back and
+  // returns whether the backend can go on from it.
+  save(): unknown;
+  load(state: unknown): boolean;
 }
 
 export interface AgentOptions {
@@ -162,6 +167,24 @@ export interface AgentOptions {
   snapshot: (selection: Selection | null) => string;
   broadcast: (ev: AgentEvent) => void;
   onTurnEnd?: () => void;
+  // After a turn's `done` is in the log: the conversation is whole again.
+  onIdle?: () => void;
+}
+
+// A restored conversation, as text for a backend that never had it. Tool
+// results are not in the log, only their one-line summaries.
+function transcript(log: AgentEvent[], max = 24000): string | null {
+  const out: string[] = [];
+  for (const ev of log) {
+    if (ev.kind === "user") out.push(`User: ${ev.text}`);
+    else if (ev.kind === "text") out.push(`You: ${ev.text}`);
+    else if (ev.kind === "tool") out.push(`(you called ${ev.name} ${ev.summary})`);
+    else if (ev.kind === "error") out.push(`(error: ${ev.text})`);
+  }
+  if (!out.length) return null;
+  const all = out.join("\n\n");
+  const body = all.length > max ? "… (the beginning is cut)\n" + all.slice(all.length - max) : all;
+  return `<earlier-conversation>\nThis conversation was restored from the pad's history. It is what you and the user said up to the point the pad has been put back to, and nothing after it. You no longer have your tool results from it: read the pad before you edit.\n\n${body}\n</earlier-conversation>`;
 }
 
 export class Agent {
@@ -170,6 +193,13 @@ export class Agent {
   log: AgentEvent[] = [];
   private backend: Backend | null;
   private ctl: AbortController | null = null;
+  // After a restore the backend has to pick the conversation up where the
+  // restored log ends. `exact`: it was given its own state of that moment and
+  // goes on from there. `primer`: it has no such state (or `exact` failed), so
+  // it starts afresh and the log goes in front of the next message as text.
+  // Either way it knows the restored conversation and nothing after it.
+  private exact = false;
+  private primer: string | null = null;
 
   constructor(private o: AgentOptions) {
     this.backend = pickBackend(o);
@@ -194,11 +224,28 @@ export class Agent {
     const ctl = (this.ctl = new AbortController());
     this.emit({ kind: "user", text });
     this.emit({ kind: "start" });
-    const message = `${this.o.snapshot(selection)}\n\n${text}`;
+    // The log up to this turn, for the fallback below.
+    const before = this.log.slice(0, -2);
+    const turn = `${this.o.snapshot(selection)}\n\n${text}`;
+    const message = this.primer ? `${this.primer}\n\n${turn}` : turn;
+    const exact = this.exact;
+    this.primer = null;
+    this.exact = false;
     const backend = this.backend;
     (async () => {
+      let said = 0;
+      const emit: Emit = (ev) => { said++; this.emit(ev); };
       try {
-        await backend.run(message, this.emit, ctl.signal);
+        try {
+          await backend.run(message, emit, ctl.signal);
+        } catch (e) {
+          // The backend could not go on from its restored state (Claude Code
+          // deletes old sessions, for one). Start afresh from the text instead.
+          if (!exact || said || ctl.signal.aborted) throw e;
+          backend.reset();
+          const primer = transcript(before);
+          await backend.run(primer ? `${primer}\n\n${turn}` : turn, emit, ctl.signal);
+        }
       } catch (e: any) {
         if (!ctl.signal.aborted) this.emit({ kind: "error", text: String(e?.message ?? e) });
       }
@@ -207,8 +254,29 @@ export class Agent {
       this.busy = false;
       try { this.o.onTurnEnd?.(); } catch {}
       this.emit({ kind: "done" });
+      try { this.o.onIdle?.(); } catch {}
     })();
     return null;
+  }
+
+  // The backend's state, for a commit: see `restore`.
+  state(): unknown {
+    const data = this.backend?.save();
+    return data == null ? null : { backend: this.info.backend, data };
+  }
+
+  // Puts back a conversation from the pad's history: the log the pages show,
+  // and the context the backend works from. `state` is what `state()` gave
+  // when the commit was made. With it the backend goes on from exactly that
+  // moment: what was said later is not in its context. Without it (another
+  // backend, an old commit) it starts afresh and is told the log as text with
+  // the next message. Nothing is broadcast: the caller tells the pages.
+  restore(log: AgentEvent[], state?: any) {
+    this.ctl?.abort();
+    this.backend?.reset();
+    this.log = log.map((ev) => ({ ...ev }));
+    this.exact = !!this.backend && state?.backend === this.info.backend && this.backend.load(state.data);
+    this.primer = this.exact ? null : transcript(this.log);
   }
 
   stop() { this.ctl?.abort(); }
@@ -216,6 +284,8 @@ export class Agent {
   reset() {
     this.ctl?.abort();
     this.backend?.reset();
+    this.primer = null;
+    this.exact = false;
     this.log = [];
     this.emit({ kind: "reset" });
     this.log = [];
@@ -254,6 +324,11 @@ const INHERITED = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(ENTRYPOINT
 class ClaudeBackend implements Backend {
   info: AgentInfo;
   private session: string | null = null;
+  // The last entry of the session that this conversation has: the message the next turn follows.
+  private last: string | null = null;
+  // Set by `load`: the session may go on past `last` (the user went back in
+  // the history), so the next turn resumes it at `last`, in a copy of its own.
+  private rewind = false;
   private model = process.env.CATPAD_AGENT_MODEL || undefined;
   private cwd: string;
 
@@ -263,7 +338,16 @@ class ClaudeBackend implements Backend {
     mkdirSync(this.cwd, { recursive: true });
   }
 
-  reset() { this.session = null; }
+  reset() { this.session = null; this.last = null; this.rewind = false; }
+
+  save() { return this.session && this.last ? { session: this.session, at: this.last } : null; }
+  load(s: any) {
+    if (typeof s?.session !== "string" || typeof s?.at !== "string") return false;
+    this.session = s.session;
+    this.last = s.at;
+    this.rewind = true;
+    return true;
+  }
 
   args(): string[] {
     // `client=catpad-agent` tells the endpoint not to send the prompt again as
@@ -284,6 +368,9 @@ class ClaudeBackend implements Backend {
       "--disable-slash-commands",
     ];
     if (this.session) a.push("--resume", this.session);
+    // Only the session up to and including `last`, as a new session: the
+    // original keeps its later turns, for the commits that still point at them.
+    if (this.session && this.rewind && this.last) a.push("--resume-session-at", this.last, "--fork-session");
     if (this.model) a.push("--model", this.model);
     return a;
   }
@@ -318,7 +405,8 @@ class ClaudeBackend implements Backend {
           let m: any;
           try { m = JSON.parse(line); } catch { continue; }
           if (process.env.CATPAD_DEBUG && process.env.CATPAD_DEBUG !== "0") console.log("claude:", line.slice(0, 300));
-          if (m.session_id) this.session = m.session_id;
+          if (m.session_id && m.session_id !== this.session) { this.session = m.session_id; this.rewind = false; }
+          if ((m.type === "assistant" || m.type === "user") && typeof m.uuid === "string") { this.last = m.uuid; this.rewind = false; }
           if (m.type === "system" && m.subtype === "init") {
             const s = (m.mcp_servers ?? []).find((x: any) => x.name === "catpad");
             if (s && s.status !== "connected") emit({ kind: "error", text: `Claude Code could not reach catpad's MCP endpoint (${s.status}).` });
@@ -355,12 +443,12 @@ class ClaudeBackend implements Backend {
     if (result?.is_error || (result && result.subtype !== "success")) {
       const why = result.result || (result.errors ?? []).join("; ") || result.subtype;
       // A conversation that cannot be resumed is started again next time.
-      if (/no conversation found/i.test(String(why))) this.session = null;
+      if (/no conversation found/i.test(String(why))) this.reset();
       throw new Error(`Claude Code: ${why}`);
     }
     if (!result) {
       const err = (await stderr).trim();
-      if (/no conversation found/i.test(err)) this.session = null;
+      if (/no conversation found/i.test(err)) this.reset();
       throw new Error(`Claude Code exited (${code})${err ? `: ${err.split("\n").slice(-5).join(" ")}` : " without a result"}`);
     }
     // Without partial messages (an older Claude Code), the final text is all there is.
@@ -386,6 +474,14 @@ class OpenAIBackend implements Backend {
   }
 
   reset() { this.history = []; }
+
+  // The messages themselves are the state: a copy of them is the conversation.
+  save() { return this.history.length ? structuredClone(this.history) : null; }
+  load(s: any) {
+    if (!Array.isArray(s)) return false;
+    this.history = structuredClone(s);
+    return true;
+  }
 
   private tools() {
     return TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema } }));

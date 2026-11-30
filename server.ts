@@ -1,5 +1,6 @@
-// catpad's server (catpad: a category theory notepad). Two files, no
-// dependencies: `bun server.ts`, with the agent in agent.ts.
+// catpad's server (catpad: a category theory notepad). Three files, no
+// dependencies: `bun server.ts`, with the agent in agent.ts and the history in
+// history.ts.
 //
 //   browser ⇄ WebSocket ⇄ this ⇄ lean --server (the Lean language server)
 //                              ⇄ tectonic + pdftocairo (TikZ → PDF → SVG)
@@ -22,6 +23,7 @@
 //
 //   CATPAD_LEAN_DIR   a built Lake project with Mathlib (default ./lean)
 //   CATPAD_SANDBOX=0  run Lean without a sandbox (bwrap on Linux, sandbox-exec on macOS)
+//   CATPAD_DB         the history's SQLite database (default ./catpad.db)
 //   CATPAD_DEBUG=1    log what the language server and the agent report
 //   LEAN_TIMEOUT_MS   how long one check may take (60000)
 //   PORT              8792
@@ -32,11 +34,13 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeF
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { Agent, readPrompt, TOOLS, TOOL_NAMES, type AgentEvent, type Selection, type ToolResult } from "./agent";
+import { History, type Check, type Kind } from "./history";
 
 const HERE = import.meta.dir;
 const LEAN_DIR = process.env.CATPAD_LEAN_DIR || join(HERE, "lean");
 const PORT = Number(process.env.PORT ?? 8792);
 const CACHE = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "catpad");
+const DB = process.env.CATPAD_DB || join(HERE, "catpad.db");
 const DEBUG = !!process.env.CATPAD_DEBUG && process.env.CATPAD_DEBUG !== "0";
 const BWRAP = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -551,6 +555,7 @@ interface Checked {
   specs: Spec[];
   sources: string[];
   renders: Promise<Rendered>[];
+  rendered: (Rendered | undefined)[]; // `renders`, as each one arrives
 }
 
 const pad = {
@@ -563,6 +568,8 @@ const pad = {
   agentSeen: null as string | null,
   // The buffer at the end of the agent's last turn, for "has the user changed it since".
   afterTurn: null as string | null,
+  // Whether the pad was put back from its history since the agent's last turn.
+  restored: false,
 };
 
 // A range the prelude reported, moved from the document's lines to the buffer's.
@@ -581,7 +588,10 @@ function digest(ev: { version: number; ms: number; messages: Msg[]; failed?: boo
     return false;
   });
   const sources = specs.map(tikz);
-  return { version: ev.version, code, ms: ev.ms, failed: !!ev.failed, messages, specs, sources, renders: sources.map(render) };
+  const renders = sources.map(render);
+  const rendered: (Rendered | undefined)[] = sources.map(() => undefined);
+  renders.forEach((p, i) => p.then((r) => { rendered[i] = r; }));
+  return { version: ev.version, code, ms: ev.ms, failed: !!ev.failed, messages, specs, sources, renders, rendered };
 }
 
 // Waiting for a check to finish. Lean can report "done" more than once as
@@ -770,6 +780,7 @@ function setBuffer(code: string) {
   pad.known = true;
   pad.agentSeen = code;
   broadcast({ type: "buffer", code });
+  saveSoon();
 }
 
 async function writeAndCheck(code: string, what: string): Promise<ToolResult> {
@@ -855,7 +866,7 @@ function snapshot(selection: Selection | null): string {
     const { errors } = counts(c);
     status = `Lean: ${plural(errors, "error")}, ${plural(c.specs.length, "diagram")}.`;
   }
-  const changed = pad.afterTurn == null ? "This is your first turn since catpad started or the conversation was reset; read the pad before editing." : pad.afterTurn === pad.code ? "The user has not changed the buffer since your last turn." : "The user has changed the buffer since your last turn.";
+  const changed = pad.restored ? "The user has put the pad back to an earlier point in its history: the notes, the buffer and this conversation are as they were then, and the buffer may not be what you last wrote. Read the pad before editing." : pad.afterTurn == null ? "This is your first turn since catpad started or the conversation was reset; read the pad before editing." : pad.afterTurn === pad.code ? "The user has not changed the buffer since your last turn." : "The user has changed the buffer since your last turn.";
   out.push("", `${status} ${changed}`, "</pad>");
   return out.join("\n");
 }
@@ -866,8 +877,103 @@ const agent = new Agent({
   call: callTool,
   snapshot,
   broadcast: (ev: AgentEvent) => broadcast({ type: "agent", ev }),
-  onTurnEnd: () => { pad.afterTurn = pad.code; },
+  onTurnEnd: () => { pad.afterTurn = pad.code; pad.restored = false; },
+  // A turn is a commit: what was asked, and everything the agent did about it.
+  onIdle: () => {
+    const asked = [...agent.log].reverse().find((ev) => ev.kind === "user") as { text: string } | undefined;
+    const said = one(asked?.text ?? "");
+    void save("agent", "Agent: " + (said.length > 72 ? said.slice(0, 71) + "…" : said));
+  },
 });
+
+// ---------- history ----------
+//
+// The pad is committed as a whole (see history.ts) at the moments where its
+// four parts agree: when the agent finishes a turn, when the user asks for a
+// commit, and when the user has edited and then stopped for a while. What is
+// not committed yet is committed before anything replaces it: before a turn
+// starts, before a new conversation, before a restore.
+
+const history = new History(DB);
+const IDLE_MS = 20000; // how long after the last edit an edit commits itself
+
+// What Lean and TeX made of the buffer as it is now, if they have finished.
+function checkNow(): Check | null {
+  const c = pad.last;
+  if (!c || c.code !== pad.code || c.rendered.some((r) => !r)) return null;
+  return {
+    ms: c.ms, failed: c.failed, messages: c.messages,
+    diagrams: c.specs.map((s, i) => ({ ...s, key: "d" + sha(c.sources[i]), tikz: c.sources[i], unit: UNIT, ...c.rendered[i] })),
+  };
+}
+
+const historyNow = () => ({ type: "history", head: history.head, branch: history.branch, branches: history.branches(), commits: history.list() });
+const announce = () => broadcast(historyNow());
+
+// Commits the pad as it is this instant, with the check only if it is ready.
+// Returns whether there was anything to commit.
+function record(kind: Kind, message?: string): boolean {
+  if (!pad.known || agent.busy) return false;
+  let c;
+  try { c = history.commit({ notes: pad.notes, code: pad.code, log: agent.log, check: checkNow(), agent: agent.state() }, kind, message); }
+  catch (e: any) { console.error("history: could not commit:", e?.message ?? e); return false; }
+  if (c) announce();
+  return !!c;
+}
+
+// Commits once Lean and TeX have caught up with the buffer, so that the commit
+// has its diagrams. One at a time, in the order asked.
+let saving: Promise<unknown> = Promise.resolve();
+let idle: Timer | undefined;
+function save(kind: Kind, message?: string): Promise<boolean> {
+  clearTimeout(idle);
+  const p = saving.then(async () => {
+    if (agent.busy) return false;
+    if (lean.ready && pad.code.trim()) await current();
+    return record(kind, message);
+  }).catch(() => false);
+  saving = p;
+  return p;
+}
+function saveSoon() {
+  clearTimeout(idle);
+  idle = setTimeout(() => void save("edit"), IDLE_MS);
+}
+
+// Puts the pad back to a commit: notes, buffer, conversation and diagrams
+// together, and the agent's own context with them, so that it knows what it
+// knew at that commit and nothing that came after. Returns why not, or null
+// when it is done.
+function checkout(id: string): string | null {
+  if (agent.busy) return "The agent is working. Stop it first, or wait.";
+  const t = history.get(id);
+  if (!t) return "That commit is not in the history.";
+  clearTimeout(idle);
+  record("edit"); // whatever is not committed yet, so a restore loses nothing
+  history.checkout(id);
+  pad.notes = t.notes;
+  pad.code = t.code;
+  pad.known = true;
+  pad.agentSeen = null;
+  pad.afterTurn = null;
+  pad.restored = true;
+  agent.restore(t.log as AgentEvent[], t.agent);
+  broadcast({ type: "restore", id, notes: t.notes, code: t.code, log: agent.log, check: t.check });
+  announce();
+  return null;
+}
+
+// The pad starts where it was left: HEAD's conversation, notes and buffer.
+// A page that connects brings its own notes and buffer, and those win.
+{
+  const t = history.head && history.get(history.head);
+  if (t) {
+    pad.notes = t.notes;
+    pad.code = t.code;
+    pad.known = true;
+    agent.restore(t.log as AgentEvent[], t.agent);
+  }
+}
 
 // ---------- MCP ----------
 
@@ -927,7 +1033,7 @@ async function mcp(req: Request): Promise<Response> {
 
 // ---------- HTTP ----------
 
-const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".lean": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8" };
+const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".lean": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".woff2": "font/woff2" };
 
 Bun.serve({
   port: PORT,
@@ -961,6 +1067,7 @@ Bun.serve({
       sockets.add(ws);
       ws.send(JSON.stringify({ type: "status", ready: lean.ready, error: lean.error }));
       ws.send(JSON.stringify({ type: "hello", agent: agent.info, log: agent.log, busy: agent.busy, pad: pad.known ? { code: pad.code, notes: pad.notes } : null }));
+      ws.send(JSON.stringify(historyNow()));
     },
     close(ws) {
       sockets.delete(ws);
@@ -971,6 +1078,7 @@ Bun.serve({
       try { m = JSON.parse(String(raw)); } catch { return; }
       const pos = (): Pos | null => (Number.isInteger(m.line) && Number.isInteger(m.ch) && m.line >= 0 && m.ch >= 0 ? { line: m.line, ch: m.ch } : null);
       if (m.type === "check" && typeof m.code === "string") {
+        if (m.code !== pad.code || !pad.known) saveSoon();
         pad.code = m.code;
         pad.known = true;
         try {
@@ -988,18 +1096,42 @@ Bun.serve({
       } else if (m.type === "complete" && pos() && typeof m.prefix === "string") {
         ws.send(JSON.stringify({ type: "complete", id: m.id, items: await lean.complete(pos()!, m.prefix) }));
       } else if (m.type === "notes" && typeof m.text === "string") {
+        if (m.text !== pad.notes || !pad.known) saveSoon();
         pad.notes = m.text;
         pad.known = true;
       } else if (m.type === "agent" && typeof m.text === "string") {
         const sel = m.selection && (m.selection.from === "notes" || m.selection.from === "lean") && typeof m.selection.text === "string" ? (m.selection as Selection) : null;
+        // The user's own edits are a commit of their own, apart from what the agent is about to do.
+        if (!agent.busy && m.text.trim()) { clearTimeout(idle); record("edit"); }
         const err = agent.send(m.text, sel);
         if (err) ws.send(JSON.stringify({ type: "agent", ev: { kind: "error", text: err } }));
       } else if (m.type === "agent-stop") {
         agent.stop();
       } else if (m.type === "agent-reset") {
+        // The conversation that is about to go stays in the history.
+        if (!agent.busy) record("edit");
         agent.reset();
         pad.agentSeen = null;
         pad.afterTurn = null;
+        pad.restored = false;
+        saveSoon();
+      } else if (m.type === "commit") {
+        const note = (text: string) => ws.send(JSON.stringify({ type: "history-note", text }));
+        if (agent.busy) return note("The agent is working. Its turn is committed when it ends.");
+        const said = typeof m.message === "string" ? m.message.slice(0, 200).trim() : "";
+        if (await save("manual", said)) return note("Committed.");
+        // Nothing has changed since the pad last committed itself: the message is for that commit.
+        if (!said || !history.head) return note("Nothing to commit: the pad is as HEAD has it.");
+        history.rename(history.head, said);
+        announce();
+        note("Nothing has changed since HEAD, so HEAD got your message.");
+      } else if (m.type === "branch-rename" && typeof m.from === "string" && typeof m.to === "string") {
+        const err = history.renameBranch(m.from, m.to);
+        if (err) ws.send(JSON.stringify({ type: "history-note", text: err }));
+        else announce();
+      } else if (m.type === "checkout" && typeof m.id === "string") {
+        const err = checkout(m.id);
+        if (err) ws.send(JSON.stringify({ type: "history-note", text: err }));
       }
     },
   },

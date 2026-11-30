@@ -1,8 +1,8 @@
 /-! # A Fibonacci identity is a Plücker relation
 
-For all integers a, b, c:
+For all integers $a$, $b$, $c$:
 
-  (-1)^c F(a) F(b-c) + (-1)^b F(c) F(a-b) + (-1)^a F(b) F(c-a) = 0
+  $$(-1)^c F(a) F(b-c) + (-1)^b F(c) F(a-b) + (-1)^a F(b) F(c-a) = 0$$
 
 Click anything in the diagrams on the right. Edit anything here. -/
 
@@ -12,7 +12,7 @@ abbrev V := ℤ × ℤ
 /-- The bracket: the 2×2 determinant of two vectors. -/
 def br (u w : V) : ℤ := u.1 * w.2 - u.2 * w.1
 
-/-- One step of the recurrence, (x, y) ↦ (y, x + y). It can be undone, so it
+/-- One step of the recurrence, $(x, y) \mapsto (y, x + y)$. It can be undone, so it
 runs backwards as well as forwards. -/
 def T : V ≃ V where
   toFun u := (u.2, u.1 + u.2)
@@ -20,7 +20,7 @@ def T : V ≃ V where
   left_inv u := by ext <;> simp
   right_inv u := by ext <;> simp
 
-/-- The orbit: v n = (F n, F (n+1)), for every integer n. -/
+/-- The orbit: $v_n = (F_n, F_{n+1})$, for every integer $n$. -/
 def v (n : ℤ) : V := (T ^ n) (0, 1)
 
 /-- The Fibonacci numbers, negative indices included. -/
@@ -36,7 +36,7 @@ def scale (s : ℤˣ) (x : ℤ) : ℤ := s * x
 /-- The bracket, as a map out of pairs. -/
 def det : V × V → ℤ := fun p => br p.1 p.2
 
-/-- One step flips the bracket. This is det T = -1. -/
+/-- One step flips the bracket. This is $\det T = -1$. -/
 theorem br_step (u w : V) : br (T u) (T w) = -br u w := by
   simp [br, T]; ring
 
@@ -47,7 +47,7 @@ theorem br_back (u w : V) : br (T⁻¹ u) (T⁻¹ w) = -br u w := by
   change br (T.symm u) (T.symm w) = -br u w
   linarith
 
-/-- n steps multiply the bracket by (-1)^n. -/
+/-- $n$ steps multiply the bracket by $(-1)^n$. -/
 theorem br_pow (n : ℤ) (u w : V) : br ((T ^ n) u) ((T ^ n) w) = n.negOnePow * br u w := by
   induction n using Int.induction_on generalizing u w with
   | zero => simp
@@ -61,7 +61,7 @@ theorem br_pow (n : ℤ) (u w : V) : br ((T ^ n) u) ((T ^ n) w) = n.negOnePow * 
 section
 variable (n : ℤ)
 
-/-- The square commutes: the bracket is natural, up to the sign (-1)^n. -/
+/-- The square commutes: the bracket is natural, up to the sign $(-1)^n$. -/
 theorem sign_square : det ∘ Prod.map (T ^ n) (T ^ n) = scale n.negOnePow ∘ det := by
   funext p; exact br_pow n p.1 p.2
 
@@ -141,7 +141,7 @@ theorem fib_identity (a b c : ℤ) :
 
 Fix y. In the other three vectors the expression is linear in each and changes
 sign when two are swapped: it is a 3-form on the plane. Every 3-form factors
-through Λ³V, and for a plane the map into Λ³V is already zero. -/
+through $\Lambda^3 V$, and for a plane the map into $\Lambda^3 V$ is already zero. -/
 
 /-- The Plücker expression with its last vector fixed, as an alternating 3-form. -/
 def plForm (y : V) : V [⋀^Fin 3]→ₗ[ℤ] ℤ where
@@ -166,7 +166,7 @@ theorem iota_zero : exteriorPower.ιMulti ℤ 3 (M := V) = 0 :=
 section
 variable (y : V)
 
-/-- Every 3-form factors through Λ³V. That is what Λ³V is for. -/
+/-- Every 3-form factors through $\Lambda^3 V$. That is what $\Lambda^3 V$ is for. -/
 theorem plForm_factors :
     (exteriorPower.alternatingMapLinearEquiv (plForm y)).compAlternatingMap (exteriorPower.ιMulti ℤ 3) = plForm y :=
   exteriorPower.alternatingMapLinearEquiv_comp_ιMulti _

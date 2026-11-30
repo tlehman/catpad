@@ -1,4 +1,5 @@
-// catpad's page. No build step, no dependencies.
+// catpad's page. No build step. One dependency, vendored: KaTeX, for the math
+// in the Lean comments (web/vendor/katex, loaded by index.html as `katex`).
 //
 // Four things are kept in step: the notes (what the user pasted, in any
 // notation), the agent's conversation, the Lean buffer, and the diagrams. The
@@ -41,13 +42,32 @@ const KEYWORDS = new Set(
 );
 const TOKEN = /(\/-[\s\S]*?(?:-\/|$))|(--[^\n]*)|("(?:\\[\s\S]|[^"\\])*"?)|(#[a-z_]+)|\b(\d+(?:\.\d+)?)\b|([A-Za-z_][A-Za-z0-9_'!?]*)|([\s\S])/g;
 
+// Math in a comment, as doc-gen4 reads it: $$display$$ or $inline$. Inline math
+// stays on one line and has no space just inside its dollars, so prices do not match.
+const MATH = /\$\$([\s\S]+?)\$\$|\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$/g;
+
+// The highlighted copy of `src`, and the math in its comments as
+// [{ from, to, tex, display }]. Each one is a span.tex around its own source,
+// so the copy's text stays the buffer's text, character for character.
 function highlight(src) {
   let out = "";
+  const maths = [];
   let lineStart = true; // only whitespace so far on this line
+  const comment = (text, at) => {
+    let html = "", last = 0;
+    for (const m of text.matchAll(MATH)) {
+      const tex = (m[1] ?? m[2]).trim();
+      if (!tex) continue;
+      html += esc(text.slice(last, m.index)) + `<span class="tex">${esc(m[0])}</span>`;
+      last = m.index + m[0].length;
+      maths.push({ from: at + m.index, to: at + last, tex, display: m[1] != null });
+    }
+    return `<span class="com">${html + esc(text.slice(last))}</span>`;
+  };
   for (const m of src.matchAll(TOKEN)) {
     const [all, block, line, str, hash, num, word] = m;
     const span = (cls) => `<span class="${cls}">${esc(all)}</span>`;
-    if (block || line) out += span("com");
+    if (block || line) out += comment(all, m.index);
     else if (str) out += span("str");
     else if (hash) out += span("kw");
     else if (num) out += span("num");
@@ -59,13 +79,29 @@ function highlight(src) {
     if (all.includes("\n")) lineStart = true;
     else if (/\S/.test(all)) lineStart = false;
   }
-  return out;
+  return { html: out, maths };
 }
 
+// KaTeX's HTML for a formula, or null if KaTeX is missing or cannot parse it.
+const texHtml = (() => {
+  const cache = new Map();
+  return (tex, display) => {
+    const key = (display ? "D" : "I") + tex;
+    if (!cache.has(key)) {
+      if (cache.size > 2000) cache.clear();
+      let html = null;
+      try { html = globalThis.katex?.renderToString(display ? `\\displaystyle ${tex}` : tex, { output: "html", throwOnError: true }) ?? null; } catch {}
+      cache.set(key, html);
+    }
+    return cache.get(key);
+  };
+})();
+
 const editor = (() => {
-  const box = $("#editor"), ta = $("textarea", box), hl = $(".hl", box), marks = $(".marks", box), bands = $(".bands", box), flashes = $(".flashes", box), gutter = $(".gutter", box);
+  const box = $("#editor"), ta = $("textarea", box), hl = $(".hl", box), marks = $(".marks", box), bands = $(".bands", box), flashes = $(".flashes", box), gutter = $(".gutter", box), math = $(".math", box);
   const LH = 21, PAD = 8;
   let starts = [0];
+  let maths = [], shownMath = "";
   let onChange = () => {}, onCursor = () => {};
   let markList = [], bandList = [], gutterMarks = new Map(), lensList = new Map();
   // `raw` is true while text that nobody typed goes in: no abbreviations, no completion.
@@ -125,11 +161,63 @@ const editor = (() => {
     );
     gutter.replaceChildren(...starts.map((_, i) => el("span", gutterMarks.get(i) ?? "", String(i + 1))));
   };
+  // The math in the comments, typeset over its own source. The textarea cannot
+  // hold anything but text, so a formula gets exactly the box its source takes
+  // up: the source turns transparent and the formula is drawn in that box,
+  // shrunk if it is too big for it. A formula the caret or the selection
+  // touches shows its source instead, and so does one KaTeX cannot parse.
+  const mathOpen = () => {
+    if (document.activeElement !== ta) return "";
+    const [a, b] = [ta.selectionStart, ta.selectionEnd];
+    return maths.map((m, i) => (a <= m.to && b >= m.from ? i : -1)).filter((i) => i >= 0).join();
+  };
+  const paintMath = () => {
+    shownMath = mathOpen();
+    const open = new Set(shownMath ? shownMath.split(",").map(Number) : []);
+    const spans = hl.querySelectorAll(".tex");
+    const origin = math.getBoundingClientRect();
+    const out = [];
+    maths.forEach((m, i) => {
+      const src = spans[i];
+      const html = src && !open.has(i) ? texHtml(m.tex, m.display) : null;
+      src?.classList.toggle("raw", html == null);
+      src?.classList.toggle("bad", html == null && !open.has(i) && !!globalThis.katex);
+      if (html == null) return;
+      // One rectangle per line of source: the box is their union.
+      const rs = [...src.getClientRects()].filter((r) => r.width > 0);
+      if (!rs.length) return src.classList.add("raw");
+      const left = Math.min(...rs.map((r) => r.left)), right = Math.max(...rs.map((r) => r.right));
+      const top = Math.min(...rs.map((r) => r.top)), bottom = Math.max(...rs.map((r) => r.bottom));
+      const d = el("div", m.display ? "m display" : "m");
+      Object.assign(d.style, { left: left - origin.left + "px", top: top - origin.top + "px", width: right - left + "px", height: bottom - top + "px" });
+      const inner = el("span");
+      inner.innerHTML = html;
+      d.append(inner);
+      out.push([d, inner]);
+    });
+    math.replaceChildren(...out.map(([d]) => d));
+    // Measure them all, then shrink the ones that do not fit.
+    const sizes = out.map(([d, inner]) => [d.clientWidth / inner.offsetWidth, (d.clientHeight + 4) / inner.offsetHeight]);
+    out.forEach(([, inner], i) => {
+      const s = Math.min(1, ...sizes[i].filter(Number.isFinite));
+      if (s < 1) inner.style.transform = `scale(${s})`;
+    });
+  };
   const paint = () => {
     index();
-    hl.innerHTML = highlight(ta.value) + "\n";
+    const h = highlight(ta.value);
+    hl.innerHTML = h.html + "\n";
+    maths = h.maths;
+    paintMath();
     paintMarks();
   };
+  // Moving the caret into or out of a formula swaps its source and its picture.
+  const caretMoved = () => { if (mathOpen() !== shownMath) paintMath(); };
+  document.addEventListener("selectionchange", caretMoved);
+  ta.addEventListener("focus", caretMoved);
+  ta.addEventListener("blur", caretMoved);
+  // KaTeX's fonts arrive after the first paint, and change every formula's size.
+  document.fonts?.addEventListener?.("loadingdone", paintMath);
   const changed = () => { paint(); onChange(ta.value); onCursor(position(ta.selectionEnd)); };
   const insert = (s, from = ta.selectionStart, to = ta.selectionEnd) => {
     ta.focus({ preventScroll: true });
@@ -1028,15 +1116,20 @@ const agent = (() => {
     // The server's whole log replaces whatever is on screen: after a reload, or a reconnect, they are the same conversation.
     hello(m) {
       info = m.agent ?? { backend: "none" };
+      this.restore(m.log, m.busy);
+    },
+    // A whole log in place of the one on screen: the server's on connecting, a commit's on a restore.
+    restore(events, working = false) {
       cur = null;
       tools.clear();
       log.replaceChildren();
       busy = false;
-      for (const ev of m.log ?? []) apply(ev);
-      if (!m.busy) settle();
-      setBusy(!!m.busy);
+      for (const ev of events ?? []) apply(ev);
+      if (!working) settle();
+      setBusy(!!working);
       log.scrollTop = log.scrollHeight;
     },
+    busy: () => busy,
     connected(c) {
       connected = c;
       if (!c) { info = null; busy = false; $("#agent-pill").hidden = true; }
@@ -1054,6 +1147,177 @@ function applyBuffer(code, { flash = true } = {}) {
   if (flash) editor.flash(changed.from, changed.to);
   editor.reveal(changed.from);
   check();
+}
+
+// ---------- history ----------
+//
+// The server commits the pad as a whole: the notes, the Lean, the conversation
+// and the diagrams of one moment (history.ts). The page draws the commits as
+// the tree they are, a lane per branch, and asks for one back. Going back and
+// then changing something starts a new branch, and every branch stays here to
+// come back to.
+
+const hist = (() => {
+  const btn = $("#history-btn"), panel = $("#history"), bar = $("#branches"), list = $("#commits"), form = $("#commit-form"), msg = $("#commit-msg"), noteEl = $("#history-note");
+  let head = null, branch = null, branches = [], commits = [], noteTimer;
+  // The picture: one row per commit, one lane per branch, in CSS pixels.
+  const ROW = 44, LANE = 16, X0 = 16, R = 4.5;
+  const COLORS = ["--accent", "--cur", "--good", "--kw", "--warn", "--str", "--num"];
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+
+  const ago = (t) => {
+    const s = Math.max(0, (Date.now() - t) / 1000);
+    if (s < 45) return "just now";
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  };
+  // What is typed but not sent yet goes first, so the server commits what is on screen.
+  const flush = () => { notes.push(); check(); };
+  const checkout = (id) => {
+    if (agent.busy()) return say("The agent is working. Stop it first, or wait.");
+    flush();
+    send({ type: "checkout", id });
+  };
+
+  // The branches, each a button that goes to its tip. The one the pad is on can be renamed.
+  function renderBranches(color) {
+    const chips = branches.map((b) => {
+      const chip = el("span", "branch" + (b.name === branch ? " on" : ""));
+      chip.style.setProperty("--c", color(b.name));
+      const go = el("button", "go", b.name);
+      go.type = "button";
+      go.title = b.name === branch ? `The pad is on ${b.name}: new commits go here.` : `Go to the tip of ${b.name}: its notes, Lean, conversation and diagrams.`;
+      go.onclick = () => checkout(b.tip);
+      chip.append(el("span", "dot"), go);
+      if (b.name === branch) {
+        const edit = el("button", "edit", "✎");
+        edit.type = "button";
+        edit.title = "Rename this branch";
+        edit.onclick = () => {
+          const input = el("input");
+          input.value = b.name;
+          input.maxLength = 40;
+          input.setAttribute("aria-label", "Branch name");
+          let done = false;
+          const end = (keep) => {
+            if (done) return;
+            done = true;
+            if (keep && input.value.trim() && input.value.trim() !== b.name) send({ type: "branch-rename", from: b.name, to: input.value });
+            else render();
+          };
+          input.onkeydown = (e) => {
+            if (e.key === "Enter") { e.preventDefault(); end(true); }
+            if (e.key === "Escape") { e.stopPropagation(); end(false); }
+          };
+          input.onblur = () => end(true);
+          chip.replaceChildren(el("span", "dot"), input);
+          input.focus();
+          input.select();
+        };
+        chip.append(edit);
+      }
+      return chip;
+    });
+    if (head && !branch) chips.push(el("span", "detached", `at ${head.slice(0, 7)}, on no branch: the next change starts one`));
+    bar.replaceChildren(...chips);
+    bar.hidden = !chips.length;
+  }
+
+  // The commits as git draws them: newest at the top, each branch in a lane of
+  // its own, a line from every commit down to its parent. A branch's first
+  // commit has its parent in another lane, and the line bends over to it.
+  function render() {
+    const lane = new Map(branches.map((b, i) => [b.name, i]));
+    for (const c of commits) if (!lane.has(c.branch)) lane.set(c.branch, lane.size);
+    const color = (name) => `var(${COLORS[(lane.get(name) ?? 0) % COLORS.length]})`;
+    renderBranches(color);
+    if (!commits.length) return list.replaceChildren(el("p", "hint", "No commits yet. The pad commits itself when the agent finishes a turn, and when you stop editing for a while."));
+    const row = new Map(commits.map((c, i) => [c.id, i]));
+    const tips = new Map();
+    for (const b of branches) tips.set(b.tip, [...(tips.get(b.tip) ?? []), b.name]);
+    const x = (c) => X0 + lane.get(c.branch) * LANE, y = (i) => i * ROW + ROW / 2;
+    const width = X0 * 2 + (lane.size - 1) * LANE;
+    const g = svg("svg", { class: "graph", width, height: commits.length * ROW, "aria-hidden": "true" });
+    const dots = [];
+    commits.forEach((c, i) => {
+      const j = row.get(c.parent), cx = x(c), cy = y(i);
+      if (j != null) {
+        const px = x(commits[j]), py = y(j), k = Math.sign(px - cx) * 8;
+        g.append(svg("path", { d: px === cx ? `M${cx} ${cy}V${py}` : `M${cx} ${cy}V${py - 8}Q${cx} ${py} ${cx + k} ${py}H${px}`, stroke: color(c.branch) }));
+      } else if (c.parent) g.append(svg("path", { d: `M${cx} ${cy}V${cy + ROW / 2}`, stroke: color(c.branch), "stroke-dasharray": "2 3" })); // its parent is older than the list goes
+      if (c.id === head) dots.push(svg("circle", { cx, cy, r: R + 3.5, class: "ring", stroke: color(c.branch) }));
+      dots.push(svg("circle", { cx, cy, r: R, fill: color(c.branch), stroke: color(c.branch), class: c.kind }));
+    });
+    g.append(...dots);
+    const rows = commits.map((c) => {
+      const r = el("button", "commit" + (c.id === head ? " head" : ""));
+      r.type = "button";
+      r.style.paddingLeft = width + "px";
+      const top = el("span", "line");
+      for (const name of tips.get(c.id) ?? []) { const t = el("span", "ref", name); t.style.setProperty("--c", color(name)); top.append(t); }
+      if (c.id === head) top.append(el("span", "ref here", "HEAD"));
+      top.append(el("span", "what", c.message));
+      r.append(top, el("span", "meta", `${c.id.slice(0, 7)} · ${ago(c.at)} · ${c.kind === "agent" ? "agent turn" : c.kind === "manual" ? "committed by hand" : "edit"}`));
+      r.title = `${c.message}\n${new Date(c.at).toLocaleString()} · on ${c.branch}\n${c.id === head ? "The pad is at this commit. Click to put it back exactly." : "Click to go here: the notes, the Lean, the conversation and the diagrams of this commit, and the agent with the context it had then."}`;
+      r.onclick = () => checkout(c.id);
+      return r;
+    });
+    list.replaceChildren(g, ...rows);
+  }
+  function say(text) {
+    noteEl.textContent = text;
+    noteEl.hidden = false;
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => { noteEl.hidden = true; }, 4000);
+  }
+  function show(open) {
+    panel.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+    if (!open) return;
+    render(); // the times have moved on
+    $(".commit.head", list)?.scrollIntoView({ block: "nearest" });
+  }
+
+  btn.onclick = () => show(panel.hidden);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    flush();
+    if (ws?.readyState !== 1) return say("Not connected to the server.");
+    send({ type: "commit", message: msg.value });
+    msg.value = "";
+  };
+  document.addEventListener("pointerdown", (e) => { if (!panel.hidden && !panel.contains(e.target) && e.target !== btn) show(false); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) show(false); });
+
+  return {
+    set(m) {
+      head = m.head; branch = m.branch ?? null; branches = m.branches ?? []; commits = m.commits ?? [];
+      btn.textContent = branch ? `History · ${branch}` : head ? `History · ${head.slice(0, 7)}` : "History";
+      if (!panel.hidden) render();
+    },
+    say,
+  };
+})();
+
+// A commit comes back: all four parts at once. Its diagrams are shown as they
+// were stored, and Lean then checks the buffer again like any other edit.
+function restore(m) {
+  notes.set(m.notes);
+  agent.restore(m.log);
+  if (m.check) {
+    state.messages = m.check.messages;
+    state.diagrams = m.check.diagrams.map((dg) => ({ ...dg, svgKey: dg.svg ? dg.key : undefined }));
+    state.checked = m.code;
+  }
+  state.sel = state.hov = null;
+  applyBuffer(m.code, { flash: false });
+  state.cur = hitsAt(editor.cursor());
+  renderMessages();
+  renderDiagrams();
+  decorateEditor();
+  inspect();
 }
 
 // ---------- layout: three columns, the first one foldable ----------
@@ -1162,6 +1426,9 @@ function receive(m) {
   if (m.type === "hello") return agent.hello(m);
   if (m.type === "agent") return agent.event(m.ev);
   if (m.type === "buffer") return applyBuffer(m.code);
+  if (m.type === "history") return hist.set(m);
+  if (m.type === "history-note") return hist.say(m.text);
+  if (m.type === "restore") return restore(m);
   if (m.seq !== state.seq) return; // about an older buffer
   if (m.type === "progress") return status(`checking · line ${m.line + 1}`, "busy");
   if (m.type === "lean") {
