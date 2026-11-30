@@ -253,6 +253,10 @@ svg .halo.sel.cur, svg .halo.sel.hov { fill: var(--accent-soft); stroke: var(--a
 .tool .res { flex: 1 1 0; }
 .tool .res:not(:empty)::before { content: "→ "; }
 @keyframes spin { to { transform: rotate(360deg); } }
+#working { flex: none; display: flex; align-items: center; gap: .45rem; padding: .3rem .8rem; font-size: .8rem; color: var(--cur); border-top: 1px solid var(--line); }
+#working .dot { flex: none; width: .55rem; height: .55rem; border-radius: 50%; background: currentColor; animation: blink 1s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: .15; } }
+@media (prefers-reduced-motion: reduce) { #working .dot { animation: none; } }
 #composer { border-top: 1px solid var(--line); padding: .5rem .8rem .6rem; display: flex; flex-direction: column; gap: .35rem; background: var(--panel); }
 #prompt { width: 100%; resize: none; min-height: 2.6rem; max-height: 30vh; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .5rem; outline: none; }
 #prompt:focus { border-color: var(--cur); }

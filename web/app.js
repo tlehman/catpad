@@ -1301,6 +1301,7 @@ const agent = (() => {
   const log = $("#log"), prompt = $("#prompt"), sendB = $("#send"), stopB = $("#stop"), chip = $("#attach");
   let info = null; // the `agent` of the last hello: { backend, label, model?, hint? }
   let busy = false, connected = false;
+  let pending = false; // a message is sent and the server has not answered yet: the dot blinks from the keystroke, not from the echo
   let cur = null; // the assistant text being streamed: { node, raw }
   const tools = new Map(); // tool call id → its row
 
@@ -1343,6 +1344,7 @@ const agent = (() => {
       }
       case "start":
         settle();
+        pending = false;
         setBusy(true);
         break;
       case "text":
@@ -1370,9 +1372,12 @@ const agent = (() => {
       case "error":
         settle();
         add(el("div", "turn error", ev.text));
+        // The server refused the message: no turn is coming.
+        if (pending) { pending = false; refresh(); }
         break;
       case "done":
         settle();
+        pending = false;
         // A call that never answered was cut off by a stop or a failure.
         for (const row of tools.values()) if (row.classList.contains("pending")) row.className = "tool stopped";
         setBusy(false);
@@ -1398,10 +1403,11 @@ const agent = (() => {
   // ---- what can be sent, and the buttons that say so ----
 
   const live = () => connected && info && info.backend !== "none";
-  const canAsk = () => live() && !busy;
-  const why = () => (!connected ? "Not connected to the server" : !info ? "Waiting for the server" : info.backend === "none" ? "No agent is configured" : busy ? "The agent is working" : "");
+  const canAsk = () => live() && !busy && !pending;
+  const why = () => (!connected ? "Not connected to the server" : !info ? "Waiting for the server" : info.backend === "none" ? "No agent is configured" : busy || pending ? "The agent is working" : "");
 
   function refresh() {
+    $("#working").hidden = !(busy || pending);
     const none = info?.backend === "none";
     $("#composer").hidden = none;
     $("#nobackend").hidden = !none;
@@ -1456,6 +1462,8 @@ const agent = (() => {
     const selection = attach ? attachment() : null;
     send({ type: "agent", text, ...(selection && { selection }) });
     if (selection) drop();
+    pending = true;
+    refresh();
     return true;
   }
   const submit = () => { if (ask(prompt.value)) { prompt.value = ""; grow(); } };
@@ -1488,7 +1496,7 @@ const agent = (() => {
       cur = null;
       tools.clear();
       log.replaceChildren();
-      busy = false;
+      busy = pending = false;
       for (const ev of events ?? []) apply(ev);
       if (!working) settle();
       setBusy(!!working);
@@ -1497,7 +1505,7 @@ const agent = (() => {
     busy: () => busy,
     connected(c) {
       connected = c;
-      if (!c) { info = null; busy = false; $("#agent-pill").hidden = true; }
+      if (!c) { info = null; busy = pending = false; $("#agent-pill").hidden = true; }
       refresh();
       renderMessages();
       if (state.diagrams.length) renderDiagrams();
