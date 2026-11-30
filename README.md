@@ -2,6 +2,13 @@
 
 A category theory notepad. Paste what you have, in any notation, and get checked Lean 4 and drawn diagrams back.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="catpad with notes and the agent on the left, the Lean buffer in the middle and three checked diagrams on the right. The ⟳ of a commuting square is selected, and the theorem that proves it is lit up in the code.">
+</picture>
+
+Here the ⟳ in the first diagram was clicked. The theorem that makes the square commute, `sign_square`, lights up in the Lean buffer, and its statement shows under the diagrams.
+
 catpad keeps four components in sync:
 
 1. Notes: a freeform box for pasting expressions in any notation.

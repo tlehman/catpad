@@ -77,4 +77,5 @@ if [ "${CATPAD_DRY_RUN:-0}" = 1 ]; then
   echo "catpad: dry run, checks passed. Would exec: bun server.ts (CATPAD_LEAN_DIR=$CATPAD_LEAN_DIR)"
   exit 0
 fi
+echo "catpad: visit http://127.0.0.1:${PORT:-8792}/"
 exec bun server.ts
