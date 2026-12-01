@@ -52,5 +52,5 @@ if [ ! -x "$tool" ]; then
   chmod +x "$tool"
 fi
 mkdir -p artifacts
-ARCH=x86_64 "$tool" --no-appstream "$dir" artifacts/catpad-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$tool" --no-appstream "$dir" artifacts/catpad-x86_64.AppImage
 ls -l artifacts/catpad-x86_64.AppImage
