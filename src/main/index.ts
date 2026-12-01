@@ -16,7 +16,7 @@
 // The server reads its environment when it is first imported, so it is
 // imported (dynamically) only after all of that is set.
 import { ApplicationMenu, BrowserWindow, PATHS, Updater, Utils } from "electrobun/main";
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 
@@ -133,19 +133,52 @@ ApplicationMenu.setApplicationMenu([
     item("Stop the Agent", "agent-stop"),
     item("New Conversation", "agent-new"),
   ]),
-  menu("View", [item("Show or Hide the Notes", "notes-toggle", "b"), line, { role: "toggleFullScreen" }]),
+  menu("View", [
+    item("Zoom In", "zoom-in", "="),
+    item("Zoom Out", "zoom-out", "-"),
+    item("Actual Size", "zoom-reset", "0"),
+    line,
+    item("Show or Hide the Notes", "notes-toggle", "b"),
+    line,
+    { role: "toggleFullScreen" },
+  ]),
   menu("Window", [{ role: "minimize" }, { role: "zoom" }, line, { role: "bringAllToFront" }]),
 ]);
 ApplicationMenu.on("application-menu-clicked", (e: any) => {
   const action = e?.data?.action;
-  if (typeof action === "string" && action) server.command(action);
+  if (typeof action !== "string" || !action) return;
+  if (action.startsWith("zoom-")) zoom(action.slice(5) as "in" | "out" | "reset");
+  else server.command(action);
 });
 
 // ---------- the window ----------
 
-new BrowserWindow({
+const win = new BrowserWindow({
   title: "catpad",
   // `window=app`: this page gets the menu bar's commands, and does without menus of its own.
   url: `http://127.0.0.1:${process.env.PORT}/?window=app`,
   frame: { width: 1480, height: 920, x: 80, y: 60 },
 });
+
+// ---------- zoom ----------
+//
+// View → Zoom In, Zoom Out, Actual Size: the webview's own page zoom, as
+// Safari's ⌘+ and ⌘−. The text and everything around it grow together and
+// the page lays itself out again, so the editor's lines, the gutter and the
+// diagrams' hit areas stay where they are drawn. The steps are Safari's, and
+// the level is kept for the next start in DATA/window.json.
+const STEPS = [0.5, 0.67, 0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const windowFile = join(DATA, "window.json");
+let level = 1;
+try { const z = JSON.parse(readFileSync(windowFile, "utf8")).zoom; if (STEPS.includes(z)) level = z; } catch {}
+
+function zoom(step: "in" | "out" | "reset") {
+  const i = STEPS.indexOf(level);
+  level = step === "reset" ? 1 : STEPS[Math.max(0, Math.min(STEPS.length - 1, i + (step === "in" ? 1 : -1)))];
+  win.setPageZoom(level);
+  try { writeFileSync(windowFile, JSON.stringify({ zoom: level }) + "\n"); } catch {}
+}
+// The page asks too (⌘+ with Shift, which the menu's ⌘= does not catch, and
+// the app on Linux, which has no menu bar): server.ts `zoom` → here.
+(globalThis as any).catpadHost.zoom = zoom;
+if (level !== 1) win.setPageZoom(level);

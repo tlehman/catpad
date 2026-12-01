@@ -1232,7 +1232,7 @@ function exampleProject(): { name: string; notes: string; code: string } | { err
 
 // The desktop app's main process lends the server what a page in a webview
 // cannot do well by itself: pick a file, and show one in the file manager.
-interface Host { openFile(): Promise<string | null>; reveal(path: string): void; openUrl(url: string): void }
+interface Host { openFile(): Promise<string | null>; reveal(path: string): void; openUrl(url: string): void; zoom?(step: "in" | "out" | "reset"): void }
 // The pages outside catpad that its own pages link to, which the app opens in the system's browser.
 const OPENABLE = ["https://agent.functorial.inc/", "https://github.com/tlehman/catpad/"];
 const host = (globalThis as any).catpadHost as Host | undefined;
@@ -1513,6 +1513,9 @@ Bun.serve({
         const c = choiceOf(m.choice);
         const r = !c ? { ok: false, text: "That is not an agent catpad knows." } : m.type === "agent-test" ? await testChoice(c) : await connectAgent(c);
         ws.send(JSON.stringify({ type: m.type, ...r }));
+      } else if (m.type === "zoom" && ["in", "out", "reset"].includes(m.step)) {
+        // The app's window zooms (src/main/index.ts). A browser zooms by itself.
+        if ((ws.data as any)?.window === "app") host?.zoom?.(m.step);
       } else if (m.type === "open-url" && typeof m.url === "string") {
         // Only pages catpad itself links to: a page cannot make the app open just anything.
         if (host && OPENABLE.some((p) => m.url.startsWith(p))) host.openUrl(m.url);

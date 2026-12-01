@@ -1994,7 +1994,7 @@ const connectAgent = (() => {
     { id: "claude", name: "Claude Code", blurb: "Anthropic's coding agent, run on this machine with your Claude account." },
     { id: "codex", name: "Codex", blurb: "OpenAI's coding agent, run on this machine with your ChatGPT account or OpenAI key." },
     { id: "openai", name: "Local model", blurb: "Any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM. The model has to support tool calls." },
-    { id: "functorial", name: "Functorial Agent", blurb: "Hosted by Functorial, for Lean and Mathlib. Coming soon." },
+    { id: "functorial", name: "Functorial Agent", blurb: "Hosted by Functorial. Coming soon!" },
     { id: "none", name: "No agent", blurb: "You write the Lean. The notes, the checking and the diagrams all still work." },
   ];
   let probe = null, saved = null, current = null, pick = null, busy = false;
@@ -2241,8 +2241,29 @@ const COMMANDS = {
   "quick-explore": () => agent.ask(QUICK.explore, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
   "quick-draw": () => agent.ask(QUICK.draw, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
   "notes-toggle": () => $("#collapse").click(),
+  "zoom-in": () => send({ type: "zoom", step: "in" }),
+  "zoom-out": () => send({ type: "zoom", step: "out" }),
+  "zoom-reset": () => send({ type: "zoom", step: "reset" }),
+  "full-screen": () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.())?.catch?.(() => {}),
 };
 const runCommand = (name) => COMMANDS[name]?.();
+
+// Zoom is the window's page zoom: the app's (src/main/index.ts), or the
+// browser's own, which ⌘+ and ⌘− already drive. In the app's window the keys
+// come here when the menu bar does not take them (⌘+ with Shift, and Linux,
+// which has no menu bar), and go to the app.
+const IN_APP_WINDOW = new URLSearchParams(location.search).get("window") === "app";
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl+";
+COMMANDS["browser-zoom"] = () => toast(`The browser zooms the page: ${MOD}+ and ${MOD}− (and ${MOD}0 for actual size).`);
+if (IN_APP_WINDOW) {
+  document.addEventListener("keydown", (e) => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+    const step = e.key === "=" || e.key === "+" ? "in" : e.key === "-" || e.key === "_" ? "out" : e.key === "0" ? "reset" : null;
+    if (!step) return;
+    e.preventDefault();
+    send({ type: "zoom", step });
+  });
+}
 
 // The page's own menu bar: the same File and AI menus as the app's.
 const menubar = (() => {
@@ -2250,6 +2271,10 @@ const menubar = (() => {
   const MENUS = [
     ["File", [["New Project", "project-new"], ["Open Example", "project-example"], ["Import Project…", "project-import"], ["Export Project…", "project-export"], null, ["Projects…", "projects-open"], ["History…", "history-open"]]],
     ["AI", [["Connect Your Agent…", "agent-connect"], null, ["Formalize the Notes", "quick-formalize"], ["Explore the Notes", "quick-explore"], ["Draw the Lean", "quick-draw"], null, ["Stop the Agent", "agent-stop"], ["New Conversation", "agent-new"]]],
+    // In the app's window (Linux) zoom is the app's; in a browser it is the browser's own ⌘+ and ⌘−, said here so it can be found.
+    ["View", IN_APP_WINDOW
+      ? [["Zoom In", "zoom-in", "Ctrl+="], ["Zoom Out", "zoom-out", "Ctrl+−"], ["Actual Size", "zoom-reset", "Ctrl+0"], null, ["Show or Hide the Notes", "notes-toggle"]]
+      : [["Zoom In", "browser-zoom", `${MOD}+`], ["Zoom Out", "browser-zoom", `${MOD}−`], ["Actual Size", "browser-zoom", `${MOD}0`], null, ["Show or Hide the Notes", "notes-toggle"], ["Full Screen", "full-screen"]]],
   ];
   // Which commands can run now: the rest are shown, and greyed.
   const can = (name) =>
@@ -2273,6 +2298,7 @@ const menubar = (() => {
       for (const it of items) {
         if (!it) { pop.append(el("div", "sep")); continue; }
         const b = el("button", null, it[0]);
+        if (it[2]) b.append(el("span", "key", it[2])); // the shortcut, as a menu shows it
         b.type = "button";
         b.setAttribute("role", "menuitem");
         b.disabled = !can(it[1]);

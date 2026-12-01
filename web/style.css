@@ -288,6 +288,9 @@ header #update-btn { font-size: .8rem; }
 .menu button { border: 0; border-radius: 5px; text-align: left; color: var(--ink); padding: .3rem .6rem; font-size: .85rem; }
 .menu button:hover:not(:disabled), .menu button:focus-visible { background: var(--cur); color: #fff; outline: none; }
 .menu .sep { height: 1px; background: var(--line); margin: .25rem .3rem; }
+.menu button { display: flex; gap: 1.5rem; }
+.menu .key { margin-left: auto; color: var(--dim); font-size: .8rem; }
+.menu button:hover:not(:disabled) .key, .menu button:focus-visible .key { color: inherit; opacity: .8; }
 #backend { cursor: pointer; }
 #backend:hover { color: var(--ink); text-decoration: underline dotted; }
 #nobackend p { margin: 0 0 .5rem; }

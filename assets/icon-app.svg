@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs><filter id="s" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity="0.35"/></filter></defs>
+<g transform="translate(100 100) scale(0.8046875)">
+<rect width="1024" height="1024" rx="229.9" fill="#000" filter="url(#s)"/>
+<g fill="#fff" stroke="#fff" stroke-width="28.8" stroke-linejoin="round">
+<path transform="translate(710 292) rotate(0) scale(0.57)" d="M-694.7 -28.7H-146.4Q-165.8 -49.7 -185.2 -82.5Q-204.6 -115.3 -224.8 -157.3H-177.9Q-93.8 -58.6 0 -11.7V11.7Q-93.8 58.6 -177.9 157.3H-224.8Q-204.6 115.3 -185.2 82.5Q-165.8 49.7 -146.4 28.7H-694.7Z"/>
+<path transform="translate(571.6 730.2) rotate(120.3) scale(0.57)" d="M-683.6 -28.7H-146.4Q-165.8 -49.7 -185.2 -82.5Q-204.6 -115.3 -224.8 -157.3H-177.9Q-93.8 -58.6 0 -11.7V11.7Q-93.8 58.6 -177.9 157.3H-224.8Q-204.6 115.3 -185.2 82.5Q-165.8 49.7 -146.4 28.7H-683.6Z"/>
+<path transform="translate(452.4 730.2) rotate(59.7) scale(0.57)" d="M-683.6 -28.7H-146.4Q-165.8 -49.7 -185.2 -82.5Q-204.6 -115.3 -224.8 -157.3H-177.9Q-93.8 -58.6 0 -11.7V11.7Q-93.8 58.6 -177.9 157.3H-224.8Q-204.6 115.3 -185.2 82.5Q-165.8 49.7 -146.4 28.7H-683.6Z"/>
+</g>
+
+<g fill="#fff"><circle cx="196" cy="292" r="64"/><circle cx="828" cy="292" r="64"/><circle cx="512" cy="832" r="64"/></g>
+</g>
+</svg>

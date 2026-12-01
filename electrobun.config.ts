@@ -15,7 +15,12 @@
 import type { ElectrobunConfig } from "electrobun";
 import pkg from "./package.json";
 
+// Signing and notarizing need an Apple Developer ID (and, to notarize, an App
+// Store Connect API key or an Apple ID). The release workflow sets these from
+// the repository's secrets when it has them. Without them the app is signed
+// ad hoc (scripts/postwrap.ts), so macOS lets it open after asking once.
 const signed = !!process.env.ELECTROBUN_DEVELOPER_ID;
+const notarize = signed && !!(process.env.ELECTROBUN_APPLEAPIKEY || process.env.ELECTROBUN_APPLEID);
 
 export default {
   app: {
@@ -36,15 +41,20 @@ export default {
       "lean/lean-toolchain": "catpad/lean/lean-toolchain",
     },
     mac: {
-      // Signing and notarizing need an Apple Developer ID. Without one the app
-      // is unsigned, and macOS asks once before the first launch.
       codesign: signed,
-      notarize: signed && !!process.env.ELECTROBUN_APPLEID,
+      notarize,
+      icons: "icon.iconset", // scripts/icon.ts draws it
     },
     linux: {
-      // GTK WebKit, as the distribution ships it.
-      bundleCEF: false,
+      // Chromium (CEF) comes inside the app, so it runs on any distribution
+      // without asking for WebKitGTK, which many desktops do not have.
+      bundleCEF: true,
+      defaultRenderer: "cef",
+      icon: "assets/icon-512.png",
     },
+  },
+  scripts: {
+    postWrap: "scripts/postwrap.ts",
   },
   release: {
     baseUrl: "https://github.com/tlehman/catpad/releases/latest/download",
