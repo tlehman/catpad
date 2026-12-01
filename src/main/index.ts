@@ -102,7 +102,24 @@ process.env.PORT ||= String(freePort(8792));
 // process, with a word to the user when catpad is already open.
 const { claim } = await import("../../lock");
 const { isMainThread, threadId } = await import("worker_threads");
-const claimed = claim(DATA, Number(process.env.PORT));
+let claimed = claim(DATA, Number(process.env.PORT));
+// Held by this same process: Electrobun has started this code a second time
+// (on Linux it sometimes does, in a fresh worker). Whether the first copy is
+// still there is what decides: if its server answers, this copy stands down;
+// if it does not within a few seconds, the first copy is gone and this one
+// takes over.
+if (!claimed.ok && claimed.here) {
+  const answers = async () => {
+    if (!claimed.ok && claimed.port) try { return (await fetch(`http://127.0.0.1:${claimed.port}/api/status`, { signal: AbortSignal.timeout(1000) })).ok; } catch {}
+    return false;
+  };
+  let alive = false;
+  for (let i = 0; i < 8 && !alive; i++) { alive = await answers(); if (!alive) await Bun.sleep(1000); }
+  if (!alive) {
+    try { (await import("fs")).unlinkSync(join(DATA, "server.lock")); } catch {}
+    claimed = claim(DATA, Number(process.env.PORT));
+  }
+}
 console.log(`catpad: pid ${process.pid}, ${isMainThread ? "main thread" : `worker ${threadId}`}, ${claimed.ok ? "runs the server" : "stands down"}`);
 if (!claimed.ok) {
   if (!claimed.here) {
