@@ -32,7 +32,13 @@ catpad is a desktop app for macOS (Apple silicon), Linux (x86-64) and Windows (x
 curl -fsSL https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install.sh | sh
 ```
 
-On macOS this puts catpad in Applications and opens it. On Linux it unpacks the AppImage into `~/.local/share/catpad`, so it needs no FUSE, and adds catpad to your applications menu and to `~/.local/bin`. The script is [scripts/install.sh](scripts/install.sh "the installer"), short enough to read before you run it. Run it again to reinstall. After that the app updates itself.
+On Windows, the same in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install.ps1 | iex
+```
+
+On macOS this puts catpad in Applications and opens it. On Windows it runs the installer, which puts catpad in your Start menu, needs no administrator, and opens it ([scripts/install.ps1](scripts/install.ps1 "the Windows installer script")). On Linux it unpacks the AppImage into `~/.local/share/catpad`, so it needs no FUSE, and adds catpad to your applications menu and to `~/.local/bin`. The script is [scripts/install.sh](scripts/install.sh "the installer"), short enough to read before you run it. Run it again to reinstall. After that the app updates itself.
 
 The first time catpad starts, it fetches what it needs by itself and shows its progress: Lean (elan), and the tools that draw the diagrams (tectonic and poppler). They go into catpad's own folders, so nothing asks for a password or a terminal, and a Lean you already have is used as it is. Then it downloads Mathlib's prebuilt cache, several GB, once. Expect the first start to take a while on a slow connection. After that, catpad starts at once.
 

@@ -44,7 +44,9 @@ case "$os" in
     # installer puts the app in %LOCALAPPDATA% and starts it.
     zip=$(ls artifacts/*Setup.zip | head -1)
     setup_dir=$(mktemp -d)
-    (cd "$setup_dir" && unzip -q "$OLDPWD/$zip")
+    # As scripts/install.ps1 and Explorer unpack it (the zip's paths use backslashes, which unzip complains of).
+    powershell -NoProfile -Command "Expand-Archive -Path '$(cygpath -w "$zip")' -DestinationPath '$(cygpath -w "$setup_dir")'"
+    find "$setup_dir" -maxdepth 3
     installer=$(find "$setup_dir" -iname "*Setup.exe" | head -1)
     [ -n "$installer" ] || { echo "smoke: no installer in $zip" >&2; find "$setup_dir" >&2; exit 1; }
     "$installer" >"$log" 2>&1 &
