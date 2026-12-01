@@ -18,13 +18,16 @@
 import { ApplicationMenu, BrowserWindow, PATHS, Updater, Utils } from "electrobun/main";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { homedir } from "os";
-import { join, resolve } from "path";
+import { delimiter, join, resolve } from "path";
 import { isMainThread as firstThread, threadId as firstThreadId } from "worker_threads";
 
 // Every start of this code, one line in DATA/starts.log: which process, which
 // thread, when. It is what tells a second start apart from a restart.
 function noteStart(what: string) {
-  const data = process.env.CATPAD_DATA || (process.platform === "darwin" ? join(homedir(), "Library", "Application Support", "catpad") : join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "catpad"));
+  const data = process.env.CATPAD_DATA
+    || (process.platform === "darwin" ? join(homedir(), "Library", "Application Support", "catpad")
+      : process.platform === "win32" ? join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "catpad")
+      : join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "catpad"));
   try {
     mkdirSync(data, { recursive: true });
     appendFileSync(join(data, "starts.log"), `${new Date().toISOString()} pid ${process.pid} ppid ${process.ppid} ${firstThread ? "main thread" : `worker ${firstThreadId}`} ${what} ${Bun.main}\n`);
@@ -38,6 +41,8 @@ process.env.CATPAD_APP = "1";
 // ---------- PATH ----------
 
 async function loginShellPath(): Promise<string[]> {
+  // Windows apps get the user's PATH from the system, as a terminal does.
+  if (process.platform === "win32") return [];
   const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
   try {
     const p = Bun.spawn([shell, "-ilc", 'printf "\\n__PATH__%s\\n" "$PATH"'], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
@@ -56,7 +61,7 @@ const usual = [
   "/opt/homebrew/bin", "/usr/local/bin", join(home, ".nix-profile/bin"), "/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin",
   "/usr/bin", "/bin", "/usr/sbin", "/sbin",
 ];
-process.env.PATH = [...new Set([...(await loginShellPath()), ...(process.env.PATH ?? "").split(":"), ...usual])].filter((d) => d && existsSync(d)).join(":");
+process.env.PATH = [...new Set([...(await loginShellPath()), ...(process.env.PATH ?? "").split(delimiter), ...usual])].filter((d) => d && existsSync(d)).join(delimiter);
 
 // ---------- DATA/config.env ----------
 

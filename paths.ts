@@ -15,6 +15,7 @@ export const ROOT = process.env.CATPAD_ROOT || import.meta.dir;
 function dataDir(): string {
   if (process.env.CATPAD_DATA) return process.env.CATPAD_DATA;
   if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "catpad");
+  if (process.platform === "win32") return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "catpad");
   return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "catpad");
 }
 export const DATA = dataDir();

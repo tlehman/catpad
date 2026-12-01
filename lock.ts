@@ -7,7 +7,7 @@
 // The lock names the process that holds it. A lock whose process is gone is
 // stale and is taken over. A lock held by this same process means another
 // copy of catpad's code in it (a second worker) already runs the server.
-import { mkdirSync, openSync, readFileSync, unlinkSync, writeSync, closeSync } from "fs";
+import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 
 export type Claim = { ok: true } | { ok: false; pid: number; port: number | null; here: boolean };
@@ -18,11 +18,13 @@ export function claim(data: string, port: number): Claim {
   mkdirSync(data, { recursive: true });
   const path = join(data, "server.lock");
   for (let attempt = 0; attempt < 3; attempt++) {
+    // The lock is written whole to a file of this process's own, then linked
+    // into place: link fails when the lock is there, so two starting at once
+    // cannot both win, and nobody ever reads a lock that is half written.
+    const mine = `${path}.${process.pid}`;
     try {
-      // wx: created by this call or not at all, so two starting at once cannot both win.
-      const fd = openSync(path, "wx");
-      writeSync(fd, JSON.stringify({ pid: process.pid, port, at: Date.now() }) + "\n");
-      closeSync(fd);
+      writeFileSync(mine, JSON.stringify({ pid: process.pid, port, at: Date.now() }) + "\n");
+      try { linkSync(mine, path); } finally { try { unlinkSync(mine); } catch {} }
       const release = () => {
         try { if (JSON.parse(readFileSync(path, "utf8")).pid === process.pid) unlinkSync(path); } catch {}
       };
@@ -34,6 +36,8 @@ export function claim(data: string, port: number): Claim {
       try { held = JSON.parse(readFileSync(path, "utf8")); } catch {}
       if (typeof held.pid === "number" && (held.pid === process.pid || alive(held.pid)))
         return { ok: false, pid: held.pid, port: held.port ?? null, here: held.pid === process.pid };
+      // Unreadable and new: a catpad from before this way of writing it, still writing. Not stale.
+      if (typeof held.pid !== "number") { try { if (Date.now() - statSync(path).mtimeMs < 5000) return { ok: false, pid: -1, port: null, here: false }; } catch {} }
       try { unlinkSync(path); } catch {} // stale: its process is gone
     }
   }
