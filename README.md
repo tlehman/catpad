@@ -13,7 +13,7 @@ catpad keeps four components in sync:
 
 1. Notes: a freeform box for pasting expressions in any notation.
 2. Agent: an LLM agent loop that reads the notes, writes Lean, fixes errors, and draws diagrams.
-3. Lean: an editable Lean 4 + Mathlib buffer with the language server's hover docs, goal at cursor, and completion. Every edit is checked. Errors show inline, and you can fix them by hand or hand them to the agent.
+3. Lean: an editable Lean 4 + Mathlib buffer with the language server's hover docs, goal at cursor, and completion. Every edit is checked. Errors show inline, and you can fix them by hand or hand them to the agent. ⌘F (Ctrl+F) searches the buffer, and the handles in the gutter fold a theorem, a def, a diagram, a section or a comment down to its first line.
 4. Diagrams: TikZ panels generated from a `diagram` DSL in the Lean buffer. They redraw whenever Lean finishes, and you can draw in them.
 
 On the diagrams, each part is bound to a Lean term:

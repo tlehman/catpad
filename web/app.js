@@ -75,24 +75,43 @@ const MATH = /\$\$([\s\S]+?)\$\$|\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$/g;
 // The highlighted copy of `src`, and the math in its comments as
 // [{ from, to, tex, display }]. Each one is a span.tex around its own source,
 // so the copy's text stays the buffer's text, character for character.
-function highlight(src) {
+// `hid` is what is folded away, [{ from, to }] in order: the copy leaves those
+// ranges out, as the textarea does, but is still read as the whole text, so a
+// comment that closes inside a fold is closed.
+function highlight(src, hid = []) {
   let out = "";
   const maths = [];
   let lineStart = true; // only whitespace so far on this line
+  // The part of src[a, b) that shows. Asked for in order, so `k` only moves forward.
+  let k = 0;
+  const vis = (a, b) => {
+    while (k < hid.length && hid[k].to <= a) k++;
+    if (k === hid.length || hid[k].from >= b) return src.slice(a, b);
+    let text = "", at = a;
+    for (let j = k; j < hid.length && hid[j].from < b; j++) {
+      if (hid[j].from > at) text += src.slice(at, hid[j].from);
+      at = Math.max(at, hid[j].to);
+    }
+    return at < b ? text + src.slice(at, b) : text;
+  };
   const comment = (text, at) => {
     let html = "", last = 0;
     for (const m of text.matchAll(MATH)) {
       const tex = (m[1] ?? m[2]).trim();
-      if (!tex) continue;
-      html += esc(text.slice(last, m.index)) + `<span class="tex">${esc(m[0])}</span>`;
+      const from = at + m.index, to = from + m[0].length;
+      const before = vis(at + last, from), body = vis(from, to);
       last = m.index + m[0].length;
-      maths.push({ from: at + m.index, to: at + last, tex, display: m[1] != null });
+      // A formula that is empty, or partly folded away, is text like the rest.
+      if (!tex || body !== m[0]) { html += esc(before + body); continue; }
+      html += esc(before) + `<span class="tex">${esc(body)}</span>`;
+      maths.push({ from, to, tex, display: m[1] != null });
     }
-    return `<span class="com">${html + esc(text.slice(last))}</span>`;
+    return `<span class="com">${html + esc(vis(at + last, at + text.length))}</span>`;
   };
   for (const m of src.matchAll(TOKEN)) {
     const [all, block, line, str, hash, num, word] = m;
-    const span = (cls) => `<span class="${cls}">${esc(all)}</span>`;
+    const span = (cls) => { const t = vis(m.index, m.index + all.length); return t ? `<span class="${cls}">${esc(t)}</span>` : ""; };
+    const plain = () => esc(vis(m.index, m.index + all.length));
     if (block || line) out += comment(all, m.index);
     else if (str) out += span("str");
     else if (hash) out += span("kw");
@@ -100,12 +119,63 @@ function highlight(src) {
     else if (word) {
       if (word === "diagram" || (lineStart && (word === "obj" || word === "hom" || word === "cell" || word === "comm"))) out += span("dsl");
       else if (KEYWORDS.has(word)) out += span("kw");
-      else out += esc(all);
-    } else out += esc(all);
+      else out += plain();
+    } else out += plain();
     if (all.includes("\n")) lineStart = true;
     else if (/\S/.test(all)) lineStart = false;
   }
   return { html: out, maths };
+}
+
+// What can be folded in `src`: [{ head, end }] in lines, in order of `head`,
+// each with at least one line under its first. A region is a command that
+// starts in the first column (a theorem, a def, an example, a diagram, …) with
+// the lines that belong to it: the indented ones, and the few things Lean lets
+// a command go on with in the first column. A namespace, a section or a mutual
+// block folds down to its `end`, and a comment of several lines folds too.
+const FOLD_OPEN = /^(?:@\[[^\]\n]*\]\s*)*(?:(?:noncomputable|public|private|meta)\s+)*(?:namespace|section|mutual)\b/;
+const FOLD_MORE = /^(?:\||where\b|termination_by\b|decreasing_by\b|deriving\b|[)\]}⟩])/;
+const FOLD_SKIP = /\/-[\s\S]*?(?:-\/|$)|--[^\n]*|"(?:\\[\s\S]|[^"\\])*"?/g;
+function foldRegions(src, starts) {
+  const n = starts.length, out = [];
+  const lineOf = (o) => {
+    let lo = 0, hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= o) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  };
+  // Lines that start inside a comment or a string are nobody's first line.
+  const inside = new Uint8Array(n);
+  for (const m of src.matchAll(FOLD_SKIP)) {
+    if (!m[0].includes("\n")) continue;
+    const a = lineOf(m.index), b = lineOf(m.index + Math.max(1, m[0].trimEnd().length) - 1);
+    for (let l = a + 1; l <= lineOf(m.index + m[0].length - 1); l++) inside[l] = 1;
+    if (m.index === starts[a] && m[0].startsWith("/-") && b > a) out.push({ head: a, end: b });
+  }
+  let open = -1, last = -1; // the command being read, and its last line with text on it
+  let prev = -1; // the last line with text on it at all
+  const stack = []; // the namespaces, sections and mutual blocks that are open
+  const close = () => { if (open >= 0 && last > open) out.push({ head: open, end: last }); open = -1; };
+  for (let l = 0; l < n; l++) {
+    const line = src.slice(starts[l], l + 1 < n ? starts[l + 1] - 1 : src.length);
+    if (!inside[l]) {
+      if (!line.trim()) continue;
+      if (!/^\s/.test(line) && !FOLD_MORE.test(line)) {
+        close();
+        if (line.startsWith("--") || line.startsWith("/-")) {}
+        else if (FOLD_OPEN.test(line)) stack.push(l);
+        else if (/^end\b/.test(line)) { const h = stack.pop(); if (h != null && prev > h) out.push({ head: h, end: prev }); }
+        else open = l;
+      }
+    }
+    if (open >= 0) last = l;
+    prev = l;
+  }
+  close();
+  for (const h of stack) if (prev > h) out.push({ head: h, end: prev });
+  return out.sort((x, y) => x.head - y.head);
 }
 
 // KaTeX's HTML for a formula, or null if KaTeX is missing or cannot parse it.
@@ -123,25 +193,62 @@ const texHtml = (() => {
   };
 })();
 
+// The buffer is `doc`, and every position the editor is asked about or answers
+// with is a position in it. The textarea holds `view`: the buffer without the
+// lines that are folded away. A fold hides its region from the end of its
+// first line to the end of its last, so the first line stays, and the two
+// texts differ only by whole ranges that are missing from the view.
+//
+// Typing changes the view, and the editor reads the change back into the
+// buffer. Anything else (a fold, the agent's rewrite, a completion) changes
+// the buffer or the folds, and the editor puts the view that follows into the
+// textarea as one edit. Both ways the textarea's own undo history stays whole,
+// folds included: `past` remembers which buffer and which folds each text the
+// textarea has held stands for, so an undo that brings a text back brings
+// those back with it.
 const editor = (() => {
   const box = $("#editor"), ta = $("textarea", box), hl = $(".hl", box), marks = $(".marks", box), bands = $(".bands", box), flashes = $(".flashes", box), gutter = $(".gutter", box), math = $(".math", box);
-  const LH = 21, PAD = 8;
-  let starts = [0];
+  const LH = 21, PAD = 8, KEEP = 200;
+  let doc = "", view = "";
+  let folds = []; // [{ from, to }] in the buffer. They can nest. Never changed in place.
+  let hid = []; // the outermost of them, in order: what the view leaves out
+  let starts = [0]; // where each line of the buffer starts
+  let regions = new Map(); // first line → { head, end, from, to }: what can be folded
+  let ends = new Map(); // the same, from → to
+  let rows = [0], rowOf = new Int32Array(1); // the lines that show, and the row each line is on (its fold's first line, if it is hidden)
+  let past = [], at = -1; // [{ view, doc, folds }]: what the textarea has held, and where in that it is now
+  let busy = false; // the editor is changing the textarea itself
   let maths = [], shownMath = "";
   let onChange = () => {}, onCursor = () => {};
-  let markList = [], bandList = [], gutterMarks = new Map(), lensList = new Map();
+  let markList = [], findList = [], bandList = [], gutterMarks = new Map(), lensList = new Map();
   // `raw` is true while text that nobody typed goes in: no abbreviations, no completion.
-  const api = { keyHook: null, box, ta, raw: false };
+  // `onEdit` is called after every change of the buffer, whoever made it.
+  const api = { keyHook: null, onEdit: null, box, ta, raw: false };
 
+  const eol = (l) => (l + 1 < starts.length ? starts[l + 1] - 1 : doc.length);
+  // Which lines show. After the folds change.
+  const lay = () => {
+    hid = [];
+    for (const f of [...folds].sort((a, b) => a.from - b.from || b.to - a.to)) if (!hid.length || f.from >= hid.at(-1).to) hid.push(f);
+    rows = [];
+    rowOf = new Int32Array(starts.length);
+    for (let l = 0, k = 0; l < starts.length; l++) {
+      while (k < hid.length && hid[k].to < starts[l]) k++;
+      if (!(k < hid.length && hid[k].from < starts[l])) rows.push(l);
+      rowOf[l] = rows.length - 1;
+    }
+  };
+  // The lines, and what can be folded. After the buffer changes.
   const index = () => {
     starts = [0];
-    const v = ta.value;
-    for (let i = v.indexOf("\n"); i >= 0; i = v.indexOf("\n", i + 1)) starts.push(i + 1);
+    for (let i = doc.indexOf("\n"); i >= 0; i = doc.indexOf("\n", i + 1)) starts.push(i + 1);
+    regions = new Map(foldRegions(doc, starts).map((r) => [r.head, { ...r, from: eol(r.head), to: eol(r.end) }]));
+    ends = new Map([...regions.values()].map((r) => [r.from, r.to]));
+    lay();
   };
   const offset = (line, ch) => {
-    if (line >= starts.length) return ta.value.length;
-    const end = line + 1 < starts.length ? starts[line + 1] - 1 : ta.value.length;
-    return Math.min(starts[Math.max(0, line)] + ch, end);
+    if (line >= starts.length) return doc.length;
+    return Math.min(starts[Math.max(0, line)] + ch, eol(Math.max(0, line)));
   };
   const position = (o) => {
     let lo = 0, hi = starts.length - 1;
@@ -152,40 +259,106 @@ const editor = (() => {
     return { line: lo, ch: o - starts[lo] };
   };
 
+  // Between the buffer and the view. Everything in a fold is at one place in
+  // the view, the end of the fold's first line. That place is two places in
+  // the buffer, before the fold and after it: `after` says which.
+  const toView = (o) => {
+    let gone = 0;
+    for (const h of hid) {
+      if (o <= h.from) break;
+      if (o <= h.to) return h.from - gone;
+      gone += h.to - h.from;
+    }
+    return o - gone;
+  };
+  const toDoc = (v, after = false) => {
+    let gone = 0;
+    for (const h of hid) {
+      const p = h.from - gone;
+      if (v < p) break;
+      if (v === p) return after ? h.to : h.from;
+      gone += h.to - h.from;
+    }
+    return v + gone;
+  };
+  const render = () => {
+    if (!hid.length) return doc;
+    let out = "", o = 0;
+    for (const h of hid) { out += doc.slice(o, h.from); o = h.to; }
+    return out + doc.slice(o);
+  };
+  // A selection that starts where a fold is starts after it, and one that ends there ends before it:
+  // what is selected is what is lit. Typing and cutting read the view the same way (`took`).
+  const range = () => {
+    const [a, b] = [ta.selectionStart, ta.selectionEnd];
+    const from = toDoc(a, b > a);
+    return [from, Math.max(from, toDoc(b))];
+  };
+  const caret = () => toDoc(ta.selectionEnd);
+  // The rows that lines from..to are on. A hidden line is on the row of its fold's first line.
+  const stripes = (from, to, cls) => {
+    const on = new Set();
+    for (let l = Math.max(0, from); l <= Math.min(to, starts.length - 1); l++) on.add(rowOf[l]);
+    return [...on].map((r) => {
+      const d = el("div", cls);
+      d.style.top = PAD + r * LH + "px";
+      return d;
+    });
+  };
+
   const paintMarks = () => {
-    const v = ta.value;
+    const v = view;
     const cuts = new Set([0, v.length]);
-    for (const m of markList) { cuts.add(Math.min(m.from, v.length)); cuts.add(Math.min(m.to, v.length)); }
-    // The lens goes in this copy of the text, just before its line's newline, so
-    // it lands at the end of the line in the same font without measuring anything.
-    const lens = new Map();
+    const ms = [];
+    for (const m of markList.concat(findList)) {
+      const a = toView(Math.min(m.from, doc.length)), b = toView(Math.min(m.to, doc.length));
+      if (b <= a) continue; // nothing of it shows
+      ms.push([a, b, m.cls]);
+      cuts.add(a);
+      cuts.add(b);
+    }
+    const shutAt = new Set(hid.map((h) => h.from));
+    // The worst mark on the lines a fold hides is its first line's too.
+    const worst = (l) => {
+      let cls = gutterMarks.get(l) ?? "";
+      const r = regions.get(l);
+      if (r && shutAt.has(r.from)) for (let k = l + 1; k <= r.end && cls !== "err"; k++) cls = gutterMarks.get(k) === "err" ? "err" : cls || (gutterMarks.get(k) ?? "");
+      return cls;
+    };
+    // What goes after the end of a line: a fold's count of lines, and the lens. They go in this
+    // copy of the text, just before the line's newline, so they land at the end of the line in
+    // the same font without measuring anything.
+    const tail = new Map();
+    const after = (o, html) => { cuts.add(o); tail.set(o, (tail.get(o) ?? "") + html); };
+    for (const h of hid) {
+      const head = position(h.from).line, n = position(h.to).line - head;
+      after(toView(h.from), `<span class="more ${worst(head)}" data-at="${h.from}">⋯ ${n} line${n > 1 ? "s" : ""}</span>`);
+    }
     for (const [line, l] of lensList) {
-      if (line >= starts.length) continue;
-      const end = line + 1 < starts.length ? starts[line + 1] - 1 : v.length;
-      cuts.add(end);
-      lens.set(end, `<span class="lens ${l.cls}">${esc(l.text)}</span>`);
+      if (line >= starts.length || rows[rowOf[line]] !== line) continue;
+      after(toView(eol(line)), `<span class="lens ${l.cls}">${esc(l.text)}</span>`);
     }
     const pts = [...cuts].sort((a, b) => a - b);
     let html = "";
     for (let i = 0; i + 1 < pts.length; i++) {
       const [a, b] = [pts[i], pts[i + 1]];
-      if (lens.has(a)) html += lens.get(a);
-      const cls = [...new Set(markList.filter((m) => m.from <= a && m.to >= b && m.to > m.from).map((m) => m.cls))].join(" ");
+      if (tail.has(a)) html += tail.get(a);
+      const cls = [...new Set(ms.filter((m) => m[0] <= a && m[1] >= b).map((m) => m[2]))].join(" ");
       html += cls ? `<mark class="${cls}">${esc(v.slice(a, b))}</mark>` : esc(v.slice(a, b));
     }
-    marks.innerHTML = html + (lens.get(v.length) ?? "") + "\n";
-    bands.replaceChildren(
-      ...bandList.flatMap((b) => {
-        const out = [];
-        for (let l = b.from; l <= Math.min(b.to, starts.length - 1); l++) {
-          const d = el("div", b.cls);
-          d.style.top = PAD + l * LH + "px";
-          out.push(d);
-        }
-        return out;
+    marks.innerHTML = html + (tail.get(v.length) ?? "") + "\n";
+    bands.replaceChildren(...bandList.flatMap((b) => stripes(b.from, b.to, b.cls)));
+    // Each row's number is its line's in the buffer, and next to it the handle of what starts there.
+    gutter.replaceChildren(
+      ...rows.map((l) => {
+        const row = el("span", worst(l), String(l + 1));
+        const r = regions.get(l);
+        const handle = el("i", !r ? "" : shutAt.has(r.from) ? "fold shut" : "fold");
+        if (r) handle.dataset.line = l;
+        row.append(handle);
+        return row;
       }),
     );
-    gutter.replaceChildren(...starts.map((_, i) => el("span", gutterMarks.get(i) ?? "", String(i + 1))));
   };
   // The math in the comments, typeset over its own source. The textarea cannot
   // hold anything but text, so a formula gets exactly the box its source takes
@@ -194,7 +367,7 @@ const editor = (() => {
   // touches shows its source instead, and so does one KaTeX cannot parse.
   const mathOpen = () => {
     if (document.activeElement !== ta) return "";
-    const [a, b] = [ta.selectionStart, ta.selectionEnd];
+    const [a, b] = [toDoc(ta.selectionStart), toDoc(ta.selectionEnd, true)];
     return maths.map((m, i) => (a <= m.to && b >= m.from ? i : -1)).filter((i) => i >= 0).join();
   };
   const paintMath = () => {
@@ -230,8 +403,7 @@ const editor = (() => {
     });
   };
   const paint = () => {
-    index();
-    const h = highlight(ta.value);
+    const h = highlight(doc, hid);
     hl.innerHTML = h.html + "\n";
     maths = h.maths;
     paintMath();
@@ -244,15 +416,147 @@ const editor = (() => {
   ta.addEventListener("blur", caretMoved);
   // KaTeX's fonts arrive after the first paint, and change every formula's size.
   document.fonts?.addEventListener?.("loadingdone", paintMath);
-  const changed = () => { paint(); onChange(ta.value); onCursor(position(ta.selectionEnd)); };
-  const insert = (s, from = ta.selectionStart, to = ta.selectionEnd) => {
-    ta.focus({ preventScroll: true });
-    ta.setSelectionRange(from, to);
-    if (!document.execCommand("insertText", false, s)) { ta.setRangeText(s, from, to, "end"); changed(); }
+
+  let lastCursor = -1;
+  const cursorMoved = () => {
+    const c = caret();
+    if (c === lastCursor) return;
+    lastCursor = c;
+    onCursor(position(c));
+  };
+  document.addEventListener("selectionchange", () => { if (document.activeElement === ta) cursorMoved(); });
+
+  // ---- the textarea's history, and what each text in it stands for ----
+
+  const record = () => {
+    past.length = at + 1;
+    past.push({ view, doc, folds });
+    if (past.length > KEEP) past.shift();
+    at = past.length - 1;
+  };
+  // The textarea went back (or forward again) to `now`: so do the buffer and the folds.
+  const travel = (now, back) => {
+    for (let i = back ? at - 1 : at + 1; i >= 0 && i < past.length; i += back ? -1 : 1) {
+      if (past[i].view !== now) continue;
+      at = i;
+      ({ view, doc, folds } = past[i]);
+      return true;
+    }
+    return false;
+  };
+  // The buffer's [a, b) becomes `text`. A fold before the change moves with its text, one after
+  // it stays, and one the change reaches into is no fold any more.
+  const edit = (a, b, text) => {
+    const d = text.length - (b - a);
+    doc = doc.slice(0, a) + text + doc.slice(b);
+    folds = folds.flatMap((f) => (b <= f.from ? [{ from: f.from + d, to: f.to + d }] : a >= f.to ? [f] : []));
+  };
+  // The user changed the textarea: the same change, made to the buffer. What was typed where a
+  // fold is goes before it, on its first line. What was deleted from there on was after it. A
+  // change from one side of a fold to the other takes what it hides along.
+  const took = (type = "") => {
+    const now = ta.value, old = view;
+    if (now === old) return;
+    if (type.startsWith("history") && travel(now, type === "historyUndo")) return;
+    let p = 0, s = 0;
+    const n = Math.min(old.length, now.length);
+    while (p < n && old[p] === now[p]) p++;
+    while (s < n - p && old[old.length - 1 - s] === now[now.length - 1 - s]) s++;
+    const end = old.length - s, text = now.slice(p, now.length - s);
+    // An undo this history has lost track of, giving back exactly what a fold hides: the fold opening.
+    const back = type.startsWith("history") && end === p && hid.find((h) => toView(h.from) === p && doc.slice(h.from, h.to) === text);
+    if (back) folds = folds.filter((f) => f !== back);
+    else if (!hid.length) { doc = now; folds = []; }
+    else {
+      const a = toDoc(p, end > p);
+      edit(a, Math.max(a, toDoc(end)), text);
+    }
+    view = now;
+    record();
+  };
+  const sound = (f) => ends.get(f.from) === f.to;
+  const changed = () => {
+    index();
+    paint();
+    onChange(doc);
+    api.onEdit?.();
+    lastCursor = caret();
+    onCursor(position(lastCursor));
+    // An edit can leave a fold that hides something else than a region now (a line typed under
+    // it, its first line gone). Those open, once the edit is done with.
+    queueMicrotask(() => { if (!folds.every(sound)) setFolds(folds.filter(sound)); });
   };
 
-  ta.addEventListener("input", () => {
+  // Makes the textarea say what the buffer and the folds say, as one edit the browser can undo.
+  // Only the span that differs is replaced, so the scroll position and the undo step stay as
+  // small as the change. `sel` is the selection afterwards, in the buffer. Focus goes back to
+  // wherever it was, unless it is to `stay`: the user may be typing to the agent meanwhile.
+  const show = (sel, stay = false) => {
+    const want = render(), old = ta.value;
+    const back = document.activeElement, top = box.scrollTop, left = box.scrollLeft;
+    if (want !== old) {
+      const n = Math.min(old.length, want.length);
+      let p = 0, s = 0;
+      while (p < n && old[p] === want[p]) p++;
+      while (s < n - p && old[old.length - 1 - s] === want[want.length - 1 - s]) s++;
+      // Never cut a surrogate pair in half.
+      if (p > 0 && /[\ud800-\udbff]/.test(old[p - 1])) p--;
+      if (s > 0 && /[\udc00-\udfff]/.test(old[old.length - s])) s--;
+      const text = want.slice(p, want.length - s);
+      busy = api.raw = true;
+      try {
+        ta.focus({ preventScroll: true });
+        ta.setSelectionRange(p, old.length - s);
+        if (!document.execCommand(text ? "insertText" : "delete", false, text) || ta.value !== want) ta.value = want;
+      } finally { busy = api.raw = false; }
+    }
+    view = want;
+    ta.setSelectionRange(toView(sel[0]), toView(sel[1]));
+    box.scrollTop = top;
+    box.scrollLeft = left;
+    if (stay) ta.focus({ preventScroll: true });
+    else if (back !== ta) back && back !== document.body ? back.focus({ preventScroll: true }) : ta.blur();
+  };
+  // A change to the buffer that nobody typed into the textarea.
+  const rewrite = (a, b, text, sel, stay) => {
+    edit(a, b, text);
+    index();
+    if (!folds.every(sound)) { folds = folds.filter(sound); lay(); }
+    show(sel, stay);
+    record();
+    paint();
+    onChange(doc);
+    api.onEdit?.();
+    cursorMoved();
+  };
+  const setFolds = (next) => {
+    const sel = [toDoc(ta.selectionStart), toDoc(ta.selectionEnd)];
+    folds = next;
+    lay();
+    show(sel);
+    record();
+    paint();
+    cursorMoved();
+  };
+  const shut = (r) => folds.some((f) => f.from === r.from);
+  const fold = (r, on = !shut(r)) => { if (on !== shut(r)) setFolds(on ? [...folds, { from: r.from, to: r.to }] : folds.filter((f) => f.from !== r.from)); };
+  const foldAll = (on) => setFolds(on ? [...regions.values()].map((r) => ({ from: r.from, to: r.to })) : []);
+  // Opens the folds that hide any of the buffer's [a, b).
+  const uncover = (a, b) => {
+    const keep = folds.filter((f) => !(a < f.to && b > f.from));
+    if (keep.length !== folds.length) setFolds(keep);
+  };
+
+  // At the textarea's selection, as the user's own edit.
+  const insert = (s) => {
+    ta.focus({ preventScroll: true });
+    if (!document.execCommand(s ? "insertText" : "delete", false, s)) { ta.setRangeText(s, ta.selectionStart, ta.selectionEnd, "end"); took(); changed(); }
+  };
+
+  ta.addEventListener("input", (e) => {
+    if (busy) return;
     if (!api.raw) expandAbbrev(ta);
+    took(e.inputType);
     changed();
   });
   ta.addEventListener("keydown", (e) => {
@@ -265,15 +569,41 @@ const editor = (() => {
       const indent = ta.value.slice(lineStart, ta.selectionStart).match(/^ */)[0];
       if (indent) { e.preventDefault(); insert("\n" + indent); }
     }
+    // Fold and unfold what the caret is in: ⌥⌘[ and ⌥⌘], or Ctrl+Shift+[ and Ctrl+Shift+].
+    if ((e.metaKey || e.ctrlKey) && (e.altKey || e.shiftKey) && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+      e.preventDefault();
+      const line = position(caret()).line, on = e.code === "BracketLeft";
+      const r = [...regions.values()].filter((x) => x.head <= line && line <= x.end && shut(x) !== on).at(on ? -1 : 0);
+      if (r) fold(r, on);
+    }
   });
-  let lastCursor = -1;
-  document.addEventListener("selectionchange", () => {
-    if (document.activeElement !== ta || ta.selectionEnd === lastCursor) return;
-    lastCursor = ta.selectionEnd;
-    onCursor(position(ta.selectionEnd));
+  // What is copied is the buffer's text, with what the folds in it hide.
+  for (const type of ["copy", "cut"]) {
+    ta.addEventListener(type, (e) => {
+      const [a, b] = range();
+      const text = doc.slice(a, b);
+      if (!e.clipboardData || text === view.slice(ta.selectionStart, ta.selectionEnd)) return;
+      e.clipboardData.setData("text/plain", text);
+      e.preventDefault();
+      if (type === "cut") insert("");
+    });
+  }
+  // The handles in the gutter. With Alt, every region at once.
+  gutter.addEventListener("mousedown", (e) => { if (e.target.closest("i.fold")) e.preventDefault(); });
+  gutter.addEventListener("click", (e) => {
+    const r = regions.get(Number(e.target.closest("i.fold")?.dataset.line));
+    if (r) e.altKey ? foldAll(!shut(r)) : fold(r);
+  });
+  // A click on a fold's count of lines opens it. The count is drawn under the textarea, so the click is the textarea's.
+  ta.addEventListener("click", (e) => {
+    if (!hid.length || ta.selectionStart !== ta.selectionEnd) return;
+    for (const more of marks.querySelectorAll(".more")) {
+      const r = more.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) return setFolds(folds.filter((f) => f.from !== Number(more.dataset.at)));
+    }
   });
 
-  // The text node and index inside the highlighted copy that offset `o` falls on.
+  // The text node and index inside the highlighted copy that offset `o` of the view falls on.
   const nodeAt = (o) => {
     const walk = document.createTreeWalker(hl, NodeFilter.SHOW_TEXT);
     let n, seen = 0;
@@ -285,47 +615,55 @@ const editor = (() => {
   };
 
   // A getter, so not through Object.assign, which would copy its value once.
-  Object.defineProperty(api, "value", { get: () => ta.value });
+  Object.defineProperty(api, "value", { get: () => doc });
   return Object.assign(api, {
-    set(v) { ta.value = v; changed(); },
+    // A new text, and a new undo history with it.
+    set(v) {
+      doc = view = ta.value = v;
+      folds = [];
+      past = [];
+      at = -1;
+      record();
+      changed();
+    },
     on(change, cursor) { onChange = change; onCursor = cursor; },
     offset,
     position,
-    replace: (from, to, text) => insert(text, from, to),
-    caret: () => ta.selectionEnd,
-    cursor: () => position(ta.selectionEnd),
+    replace(from, to, text) { rewrite(from, to, text, [from + text.length, from + text.length], true); },
+    caret,
+    cursor: () => position(caret()),
+    // The selection, as [from, to] in the buffer, and its text.
+    range,
+    selected: () => { const [a, b] = range(); return doc.slice(a, b); },
+    select(from, to = from) {
+      uncover(from, to);
+      ta.focus({ preventScroll: true });
+      ta.setSelectionRange(toView(from), toView(to));
+    },
     // marks: [{from, to, cls}] in offsets. bands: [{from, to, cls}] in lines. gutter: Map line → class.
     // lens: Map line → {cls, text}, a message shown at the end of its line.
     decorate(m, b, g, l = new Map()) { markList = m; bandList = b; gutterMarks = g; lensList = l; paintMarks(); },
+    // More marks, kept apart from decorate's: what a search found.
+    mark(m) { findList = m; paintMarks(); },
     // Lines from..to light up for a moment. Its own layer: decorate() repaints the bands.
     flash(from, to) {
-      const out = [];
-      for (let l = from; l <= Math.min(to, starts.length - 1); l++) {
-        const d = el("div");
-        d.style.top = PAD + l * LH + "px";
-        out.push(d);
-      }
+      const out = stripes(from, to);
       flashes.append(...out);
       setTimeout(() => out.forEach((d) => d.remove()), 1700);
     },
     // Lines from..to stay lit until peek(null): while the pointer is on a link to them.
     peek(from, to = from) {
       flashes.querySelectorAll(".peek").forEach((d) => d.remove());
-      if (from == null) return;
-      for (let l = Math.max(0, from); l <= Math.min(to, starts.length - 1); l++) {
-        const d = el("div", "peek");
-        d.style.top = PAD + l * LH + "px";
-        flashes.append(d);
-      }
+      if (from != null) flashes.append(...stripes(from, to, "peek"));
     },
     lines: () => starts.length,
     // Replaces the whole text with `code` as one edit the browser can undo.
     // Only the span that differs is replaced, so the caret, the scroll position
-    // and the undo step all stay as small as the change. Focus goes back to
-    // wherever it was: the user may be typing to the agent while it writes.
-    // Returns the lines of `code` that changed, for flashing.
+    // and the undo step all stay as small as the change, and the folds the
+    // change does not reach stay shut. Returns the lines of `code` that
+    // changed, for flashing.
     swap(code) {
-      const old = ta.value;
+      const old = doc;
       if (old === code) return null;
       const n = Math.min(old.length, code.length);
       let p = 0, s = 0;
@@ -334,15 +672,9 @@ const editor = (() => {
       // Never cut a surrogate pair in half.
       if (p > 0 && /[\ud800-\udbff]/.test(old[p - 1])) p--;
       if (s > 0 && /[\udc00-\udfff]/.test(old[old.length - s])) s--;
-      const back = document.activeElement, top = box.scrollTop, left = box.scrollLeft;
       const move = (o) => (o <= p ? o : o >= old.length - s ? o + code.length - old.length : p);
-      const [a, b] = [move(ta.selectionStart), move(ta.selectionEnd)];
       api.raw = true;
-      try { insert(code.slice(p, code.length - s), p, old.length - s); } finally { api.raw = false; }
-      ta.setSelectionRange(a, b);
-      box.scrollTop = top;
-      box.scrollLeft = left;
-      if (back !== ta) back && back !== document.body ? back.focus({ preventScroll: true }) : ta.blur();
+      try { rewrite(p, old.length - s, code.slice(p, code.length - s), [move(toDoc(ta.selectionStart)), move(toDoc(ta.selectionEnd))], false); } finally { api.raw = false; }
       // Lines: common prefix and suffix lines, the rest changed.
       const ol = old.split("\n"), nl = code.split("\n");
       let pl = 0, sl = 0;
@@ -350,19 +682,26 @@ const editor = (() => {
       while (sl < Math.min(ol.length, nl.length) - pl && ol[ol.length - 1 - sl] === nl[nl.length - 1 - sl]) sl++;
       return { from: Math.min(pl, nl.length - 1), to: Math.max(pl, nl.length - 1 - sl) };
     },
+    // Scrolls to a line. A hidden line stays hidden: it is its fold's first line that shows.
     reveal(line) {
-      const y = PAD + line * LH;
+      const y = PAD + rowOf[Math.max(0, Math.min(line, starts.length - 1))] * LH;
       if (y < box.scrollTop + 2 * LH || y > box.scrollTop + box.clientHeight - 4 * LH) box.scrollTo({ top: Math.max(0, y - box.clientHeight / 3), behavior: "smooth" });
     },
+    // Scrolls to the buffer's [from, to), opening whatever hides it.
+    show(from, to) {
+      uncover(from, to);
+      const r = this.rectAt(from), b = box.getBoundingClientRect(), g = gutter.offsetWidth;
+      if (r && (r.left < b.left + g + 8 || r.left > b.right - 60)) box.scrollLeft = Math.max(0, box.scrollLeft + r.left - b.left - g - 80);
+      this.reveal(position(from).line);
+    },
     goto(line, ch = 0) {
-      const o = offset(line, ch);
-      ta.focus({ preventScroll: true });
-      ta.setSelectionRange(o, o);
+      this.select(offset(line, ch));
       this.reveal(line);
     },
+    foldAll,
     // Where offset `o` is on screen.
     rectAt(o) {
-      const at = nodeAt(o);
+      const at = nodeAt(toView(o));
       if (!at) return null;
       const r = document.createRange();
       r.setStart(at[0], at[1]);
@@ -379,9 +718,10 @@ const editor = (() => {
       const pre = document.createRange();
       pre.setStart(hl, 0);
       pre.setEnd(r.startContainer, r.startOffset);
-      const o = pre.toString().length;
-      const c = ta.value[o];
+      const v = pre.toString().length;
+      const c = view[v];
       if (c == null || /\s/.test(c)) return null;
+      const o = toDoc(v, true);
       const at = this.rectAt(o);
       if (at && (y < at.top - 2 || y > at.bottom + 2 || x < at.left - 10)) return null; // past the end of a line
       return o;
@@ -1473,7 +1813,8 @@ const agent = (() => {
   const attachment = () => {
     const t = sources[lastSource];
     if (!t) return null;
-    const text = t.value.slice(t.selectionStart, t.selectionEnd);
+    // The editor's selection is the buffer's text, with what the folds in it hide.
+    const text = t === editor.ta ? editor.selected() : t.value.slice(t.selectionStart, t.selectionEnd);
     return text.trim() ? { from: lastSource, text } : null;
   };
   function showChip() {
@@ -2342,6 +2683,121 @@ if (IN_APP_WINDOW) {
   });
 }
 
+// ---------- find: ⌘F, or Ctrl+F, in the Lean ----------
+
+// A search of the buffer, shown as marks in the editor. It looks through what
+// is folded away too, and going to a match opens the fold it is in. What is
+// typed is the text to find, with the editor's `\name` abbreviations, so `\to`
+// finds →. With `.*` on it is a regular expression, and typed as it is.
+const find = (() => {
+  const bar = $("#find"), q = $("#find-q"), count = $("#find-n");
+  const MAX = 2000; // matches counted and lit
+  const opts = { cs: false, re: false };
+  let hits = [], cur = -1, bad = false;
+  let anchor = 0; // where in the buffer the search goes on from
+  const scan = () => {
+    hits = [];
+    bad = false;
+    if (!q.value) return;
+    const source = opts.re ? q.value : q.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let re;
+    // With `u`, case and `.` know about ℕ and 𝟙. A pattern only the older syntax allows is tried without it.
+    for (const flags of ["gmu", "gm"]) {
+      try { re = new RegExp(source, flags + (opts.cs ? "" : "i")); break; } catch {}
+    }
+    if (!re) { bad = true; return; }
+    const v = editor.value;
+    for (let m; hits.length < MAX && (m = re.exec(v)); ) {
+      if (m[0]) hits.push({ from: m.index, to: m.index + m[0].length });
+      else re.lastIndex++;
+    }
+  };
+  const paint = () => {
+    editor.mark(hits.map((h, i) => ({ ...h, cls: i === cur ? "find on" : "find" })));
+    q.classList.toggle("bad", bad || (!!q.value && !hits.length));
+    count.textContent = !q.value ? "" : bad ? "Bad pattern" : !hits.length ? "No results" : `${cur + 1} of ${hits.length}${hits.length === MAX ? "+" : ""}`;
+  };
+  // Scans again, and stands on the first match from the anchor on. With `go`, shows it.
+  const search = (go) => {
+    scan();
+    cur = hits.length ? Math.max(0, hits.findIndex((h) => h.from >= anchor)) : -1;
+    paint();
+    if (go && cur >= 0) editor.show(hits[cur].from, hits[cur].to);
+  };
+  const step = (d) => {
+    if (bar.hidden) return open();
+    if (!hits.length) return;
+    cur = (cur + d + hits.length) % hits.length;
+    anchor = hits[cur].from;
+    paint();
+    editor.show(hits[cur].from, hits[cur].to);
+  };
+  // Opens with what is selected in the editor, if that is on one line, and starts from there.
+  function open() {
+    const [a, b] = editor.range();
+    const text = editor.value.slice(a, b);
+    if (bar.hidden || document.activeElement === editor.ta) anchor = a;
+    if (text && !text.includes("\n")) q.value = text;
+    bar.hidden = false;
+    q.focus();
+    q.select();
+    search(true);
+  }
+  // Closing leaves the match it stood on selected in the editor.
+  const close = () => {
+    if (bar.hidden) return;
+    const h = hits[cur];
+    bar.hidden = true;
+    hits = [];
+    cur = -1;
+    editor.mark([]);
+    if (h) editor.select(h.from, h.to);
+    else editor.ta.focus({ preventScroll: true });
+  };
+  q.addEventListener("input", () => {
+    if (!opts.re) expandAbbrev(q);
+    search(true);
+  });
+  q.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  for (const [id, key] of [["#find-case", "cs"], ["#find-re", "re"]]) {
+    $(id).onclick = (e) => {
+      opts[key] = !opts[key];
+      e.currentTarget.setAttribute("aria-pressed", String(opts[key]));
+      search(true);
+      q.focus();
+    };
+  }
+  $("#find-prev").onclick = () => step(-1);
+  $("#find-next").onclick = () => step(1);
+  $("#find-x").onclick = close;
+  // The buffer changed under the search: the same search, of the new text, staying where it is.
+  editor.onEdit = () => { if (!bar.hidden) search(false); };
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "F3") { e.preventDefault(); return step(e.shiftKey ? -1 : 1); }
+    const mac = MOD === "⌘";
+    if (!(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "f" && !e.shiftKey) {
+      // In a browser, the browser's own find keeps the other fields (the notes, the message to the agent).
+      const field = document.activeElement?.closest?.("input, textarea, [contenteditable]");
+      if (!IN_APP_WINDOW && field && !field.closest("#left")) return;
+      e.preventDefault();
+      open();
+    } else if (k === "g" && !bar.hidden) {
+      e.preventDefault();
+      step(e.shiftKey ? -1 : 1);
+    }
+  });
+  return { open, step };
+})();
+COMMANDS["find"] = () => find.open();
+COMMANDS["find-next"] = () => find.step(1);
+COMMANDS["fold-all"] = () => editor.foldAll(true);
+COMMANDS["unfold-all"] = () => editor.foldAll(false);
+
 // The page's own menu bar: the same File and AI menus as the app's.
 const menubar = (() => {
   const bar = $("#menubar");
@@ -2350,8 +2806,8 @@ const menubar = (() => {
     ["AI", [["Connect Your Agent…", "agent-connect"], null, ["Formalize the Notes", "quick-formalize"], ["Explore the Notes", "quick-explore"], ["Draw the Lean", "quick-draw"], null, ["Stop the Agent", "agent-stop"], ["New Conversation", "agent-new"]]],
     // In the app's window (Linux) zoom is the app's; in a browser it is the browser's own ⌘+ and ⌘−, said here so it can be found.
     ["View", IN_APP_WINDOW
-      ? [["Zoom In", "zoom-in", "Ctrl+="], ["Zoom Out", "zoom-out", "Ctrl+−"], ["Actual Size", "zoom-reset", "Ctrl+0"], null, ["Show or Hide the Notes", "notes-toggle"]]
-      : [["Zoom In", "browser-zoom", `${MOD}+`], ["Zoom Out", "browser-zoom", `${MOD}−`], ["Actual Size", "browser-zoom", `${MOD}0`], null, ["Show or Hide the Notes", "notes-toggle"], ["Full Screen", "full-screen"]]],
+      ? [["Zoom In", "zoom-in", "Ctrl+="], ["Zoom Out", "zoom-out", "Ctrl+−"], ["Actual Size", "zoom-reset", "Ctrl+0"], null, ["Show or Hide the Notes", "notes-toggle"], null, ["Find in the Lean…", "find", `${MOD}F`], ["Fold All", "fold-all"], ["Unfold All", "unfold-all"]]
+      : [["Zoom In", "browser-zoom", `${MOD}+`], ["Zoom Out", "browser-zoom", `${MOD}−`], ["Actual Size", "browser-zoom", `${MOD}0`], null, ["Show or Hide the Notes", "notes-toggle"], ["Full Screen", "full-screen"], null, ["Find in the Lean…", "find", `${MOD}F`], ["Fold All", "fold-all"], ["Unfold All", "unfold-all"]]],
   ];
   // Which commands can run now: the rest are shown, and greyed.
   const can = (name) =>

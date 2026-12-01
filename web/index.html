@@ -50,6 +50,15 @@
   </section>
   <div class="split" data-split="0" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
   <section id="left">
+    <div id="find" role="search" hidden>
+      <input id="find-q" type="text" spellcheck="false" autocapitalize="none" autocomplete="off" autocorrect="off" aria-label="Find in the Lean" placeholder="Find in the Lean">
+      <span id="find-n" aria-live="polite"></span>
+      <button id="find-case" type="button" aria-pressed="false" title="Match case">Aa</button>
+      <button id="find-re" type="button" aria-pressed="false" title="Regular expression">.*</button>
+      <button id="find-prev" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button>
+      <button id="find-next" type="button" title="Next match (Enter)" aria-label="Next match">↓</button>
+      <button id="find-x" type="button" title="Close (Escape)" aria-label="Close">×</button>
+    </div>
     <div id="editor" class="editor">
       <div class="inner">
         <div class="gutter" aria-hidden="true"></div>

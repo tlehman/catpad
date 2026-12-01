@@ -7,7 +7,7 @@
   --mono: ui-monospace, "JetBrainsMono Nerd Font", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   --lh: 21px;
   --bad-soft: #c628280f; --warn-soft: #a66a000f; --flash: #1f6feb38; --user: #1f6feb0d;
-  --open: #8a6d2f;
+  --open: #8a6d2f; --find: #f2c94c59; --find-on: #f2994a8c;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -16,7 +16,7 @@
     --bad: #ff6b6b; --good: #7ccf82; --warn: #e5b454;
     --kw: #d39bf0; --com: #7d786d; --str: #8fd3a5; --num: #e0a070; --dsl: #ff8a5c;
     --bad-soft: #ff6b6b14; --warn-soft: #e5b45412; --flash: #6cb0ff40; --user: #6cb0ff12;
-    --open: #b8a26e;
+    --open: #b8a26e; --find: #e5b45440; --find-on: #ff8a5c80;
   }
 }
 * { box-sizing: border-box; }
@@ -53,10 +53,17 @@ body.resizing iframe, body.resizing svg { pointer-events: none; }
 /* ---- editor: a transparent textarea over a highlighted copy of its text ---- */
 .editor { flex: 1; min-height: 0; overflow: auto; background: var(--panel); font: 13.5px/var(--lh) var(--mono); }
 .editor .inner { display: flex; min-width: max-content; min-height: 100%; }
-.gutter { position: sticky; left: 0; z-index: 3; background: var(--panel); color: var(--dim); text-align: right; padding: 8px .6em 8px .8em; user-select: none; border-right: 1px solid var(--line); white-space: pre; opacity: .9; }
+.gutter { position: sticky; left: 0; z-index: 3; background: var(--panel); color: var(--dim); text-align: right; padding: 8px .15em 8px .8em; user-select: none; border-right: 1px solid var(--line); white-space: pre; opacity: .9; }
 .gutter span { display: block; }
 .gutter .err { color: var(--bad); font-weight: 700; }
 .gutter .warn { color: var(--warn); }
+/* Next to each number, the handle of what can be folded from that line. An open one shows while the pointer is on the gutter, a shut one always. */
+.gutter i { display: inline-block; width: 1.25em; text-align: center; font-style: normal; font-weight: 400; color: var(--dim); }
+.gutter i.fold { cursor: pointer; }
+.gutter i.fold::before { content: "▾"; opacity: 0; transition: opacity .12s; }
+.gutter:hover i.fold::before { opacity: .7; }
+.gutter i.fold:hover::before { opacity: 1; color: var(--ink); }
+.gutter i.shut::before { content: "▸"; opacity: 1; color: var(--accent); }
 .code { position: relative; flex: 1; min-width: max-content; }
 .code pre, .code textarea { margin: 0; padding: 8px 2em 40vh 12px; font: inherit; white-space: pre; tab-size: 2; border: 0; letter-spacing: 0; }
 .code pre.marks, .code .bands, .code .flashes, .code .math { position: absolute; inset: 0; pointer-events: none; }
@@ -79,6 +86,13 @@ body.resizing iframe, body.resizing svg { pointer-events: none; }
 .marks .warn { text-decoration: underline wavy var(--warn); text-decoration-skip-ink: none; text-underline-offset: 3px; }
 /* Error lens: the message at the end of its line. inline-block of exactly one line height, so it cannot change the line's box. */
 .marks .lens { display: inline-block; vertical-align: top; height: var(--lh); max-width: 64ch; overflow: hidden; text-overflow: ellipsis; margin-left: 2.5em; padding: 0 .5em; border-radius: 3px; font-style: italic; user-select: none; }
+/* What a fold hides, counted at the end of its first line. Drawn like the lens, and a click on it opens the fold. */
+.marks .more { display: inline-block; vertical-align: top; height: calc(var(--lh) - 4px); line-height: calc(var(--lh) - 4px); margin: 2px 0 0 .8em; padding: 0 .55em; border-radius: 999px; font-size: .85em; color: var(--dim); background: var(--cur-soft); border: 1px solid var(--line); box-sizing: border-box; user-select: none; }
+.marks .more.err { color: var(--bad); border-color: currentColor; background: var(--bad-soft); }
+.marks .more.warn { color: var(--warn); border-color: currentColor; background: var(--warn-soft); }
+/* What a search found, and the match it stands on. */
+.marks .find { background: var(--find); }
+.marks .find.on { background: var(--find-on); outline: 1.5px solid var(--warn); }
 .marks .lens.lerr { color: var(--bad); background: var(--bad-soft); }
 .marks .lens.lwarn { color: var(--warn); background: var(--warn-soft); }
 .hl .kw { color: var(--kw); } .hl .com { color: var(--com); font-style: italic; } .hl .str { color: var(--str); }
@@ -94,6 +108,16 @@ body.resizing iframe, body.resizing svg { pointer-events: none; }
 .math .m > span { flex: none; display: block; line-height: 1; transform-origin: center; }
 .math .m.display > span { transform-origin: left center; }
 .math .katex { font-size: 1.15em; }
+
+/* ---- find: a bar over the top right corner of the editor ---- */
+#left { position: relative; }
+#find { position: absolute; top: .4rem; right: 1.1rem; z-index: 6; display: flex; align-items: center; gap: .3rem; max-width: calc(100% - 2.2rem); padding: .3rem .4rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 24px #0000004d; }
+#find-q { flex: 1; width: 15rem; min-width: 5rem; font: 13px var(--mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .2rem .45rem; outline: none; }
+#find-q:focus { border-color: var(--cur); }
+#find-q.bad { border-color: var(--bad); }
+#find-n { flex: none; min-width: 4.5em; color: var(--dim); font-size: .8rem; white-space: nowrap; }
+#find button { flex: none; font-size: .8rem; padding: .1rem .4rem; }
+#find button[aria-pressed="true"] { color: var(--cur); border-color: var(--cur); background: var(--cur-soft); }
 
 #messages { max-height: 32%; overflow: auto; border-top: 1px solid var(--line); font: 12.5px/1.45 var(--mono); }
 #messages:empty { display: none; }

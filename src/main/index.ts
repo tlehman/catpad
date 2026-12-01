@@ -177,7 +177,7 @@ ApplicationMenu.setApplicationMenu([
     line,
     { role: "close" },
   ]),
-  menu("Edit", [{ role: "undo" }, { role: "redo" }, line, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "delete" }, { role: "selectAll" }]),
+  menu("Edit", [{ role: "undo" }, { role: "redo" }, line, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "delete" }, { role: "selectAll" }, line, item("Find…", "find", "f"), item("Find Next", "find-next", "g")]),
   menu("AI", [
     item("Connect Your Agent…", "agent-connect", "k"),
     line,
@@ -194,6 +194,8 @@ ApplicationMenu.setApplicationMenu([
     item("Actual Size", "zoom-reset", "0"),
     line,
     item("Show or Hide the Notes", "notes-toggle", "b"),
+    item("Fold All", "fold-all"),
+    item("Unfold All", "unfold-all"),
     line,
     { role: "toggleFullScreen" },
   ]),
