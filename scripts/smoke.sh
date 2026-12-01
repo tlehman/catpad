@@ -17,7 +17,7 @@ data=$(mktemp -d)
 log=$(mktemp)
 export PORT=$port CATPAD_DATA="$data" CATPAD_UPDATE_CHECK=0 CATPAD_AUTO_SETUP=0 CATPAD_AGENT=none
 
-listening() { if command -v ss >/dev/null; then ss -ltnp 2>/dev/null; else lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; fi | head -30; }
+listening() { { if command -v ss >/dev/null; then ss -ltnp; else lsof -nP -iTCP -sTCP:LISTEN; fi; } 2>/dev/null | head -30 || true; }
 echo "--- listening before"; listening
 
 # Its own process group, so the app and everything it starts stop together, and nothing else.
