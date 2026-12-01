@@ -2220,6 +2220,82 @@ const connectAgent = (() => {
   };
 })();
 
+// ---------- setting up: Lean, tectonic, poppler ----------
+//
+// What catpad needs on the machine (setup.ts on the server). When something is
+// missing, a bar says so above the pad, and "Set up…" lists each thing with
+// an Install button, or the command to run when it needs sudo. An install's
+// output comes back line by line.
+
+const setup = (() => {
+  const bar = $("#setup-bar"), dlg = $("#setup"), list = $("#setup-items"), logEl = $("#setup-log"), statusEl = $("#setup-status");
+  let items = [], busy = null, shown = false;
+  const status = (text, cls = "") => { statusEl.textContent = text; statusEl.className = cls; };
+
+  function render() {
+    const missing = items.filter((it) => !it.ok);
+    bar.hidden = !missing.length;
+    $(".what", bar).textContent = missing.length ? `catpad needs ${missing.map((it) => it.name).join(", ")} on this computer.` : "";
+    list.replaceChildren(...items.map((it) => {
+      const row = el("div", "req" + (it.ok ? " ok" : ""));
+      const text = el("div", "text");
+      text.append(el("span", "name", it.name), el("span", "why", it.why));
+      row.append(el("span", "mark", it.ok ? "✓" : "○"), text);
+      if (it.ok) row.append(el("span", "state", "installed"));
+      else if (it.auto) {
+        const b = el("button", "primary", busy === it.id ? "Installing…" : "Install");
+        b.type = "button";
+        b.disabled = !!busy;
+        b.title = it.auto;
+        b.onclick = () => {
+          busy = it.id;
+          logEl.hidden = false;
+          logEl.textContent = "";
+          status(`Installing ${it.name}…`);
+          render();
+          send({ type: "setup-install", id: it.id });
+        };
+        row.append(b);
+      } else {
+        const cmd = el("code", null, it.manual);
+        const copy = el("button", null, "Copy");
+        copy.type = "button";
+        copy.onclick = async () => { try { await navigator.clipboard.writeText(it.manual); copy.textContent = "Copied"; } catch { getSelection()?.selectAllChildren(cmd); copy.textContent = "Selected"; } };
+        const manual = el("div", "manual");
+        manual.append(el("span", "note", "Needs your password. In a terminal:"), cmd, copy);
+        text.append(manual);
+        const again = el("button", null, "Check again");
+        again.type = "button";
+        again.onclick = () => send({ type: "setup-check" });
+        row.append(again);
+      }
+      return row;
+    }));
+  }
+
+  $("#setup-open").onclick = () => { send({ type: "setup-check" }); dlg.showModal(); render(); };
+  $("#setup-close").onclick = () => dlg.close();
+  $("#setup-done").onclick = () => dlg.close();
+
+  return {
+    set(m) {
+      items = m.items ?? [];
+      if (m.done && m.done === busy) {
+        busy = null;
+        status(m.error ?? `${items.find((it) => it.id === m.done)?.name ?? "It"} is installed.`, m.error ? "bad" : "good");
+      }
+      render();
+      // The first time something is missing, the dialog opens by itself: the pad cannot work without it.
+      if (!bar.hidden && !shown && !dlg.open) { shown = true; dlg.showModal(); }
+    },
+    log(m) {
+      logEl.hidden = false;
+      logEl.textContent += m.line + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    },
+  };
+})();
+
 // ---------- menus ----------
 //
 // The commands of the menus. In the macOS app they come from its menu bar
@@ -2443,6 +2519,8 @@ function receive(m) {
   // The agent's messages are about the conversation, not about one buffer: no seq.
   if (m.type === "hello") { agent.hello(m); proj.hello(m); menubar.show(m.menus !== "native"); return showPad(m.pad.notes, m.pad.code); }
   if (m.type === "command") return runCommand(m.name);
+  if (m.type === "setup") return setup.set(m);
+  if (m.type === "setup-log") return setup.log(m);
   if (m.type === "agent-info") return agent.setInfo(m.agent);
   if (m.type === "agent-probe") return connectAgent.onProbe(m);
   if (m.type === "agent-test") return connectAgent.onTest(m);

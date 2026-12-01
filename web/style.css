@@ -345,6 +345,34 @@ dialog#connect::backdrop { background: #0000004d; }
 #connect-status.good { color: var(--good); }
 #connect-status.bad { color: var(--bad); }
 
+/* ---- setting up: what catpad needs on the machine ---- */
+#setup-bar { display: flex; align-items: center; gap: .8rem; padding: .4rem .9rem; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--line); font-size: .88rem; }
+#setup-bar .what { flex: 1; min-width: 0; }
+#setup-bar button { font-size: .82rem; }
+dialog#setup { width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 3rem); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--ink); box-shadow: 0 12px 48px #00000066; }
+dialog#setup[open] { display: flex; flex-direction: column; }
+dialog#setup::backdrop { background: #0000004d; }
+#setup .head { display: flex; align-items: center; padding: .9rem 1.1rem .2rem; }
+#setup h2 { flex: 1; margin: 0; font-size: 1.05rem; }
+#setup .x { border: 0; font-size: 1.2rem; line-height: 1; padding: .1rem .4rem; }
+#setup .lede { margin: 0; padding: 0 1.1rem .7rem; color: var(--dim); font-size: .88rem; }
+#setup-items { display: flex; flex-direction: column; gap: .35rem; padding: 0 1.1rem; }
+#setup .req { display: flex; align-items: center; gap: .7rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: 8px; }
+#setup .req .mark { flex: none; width: 1.2rem; text-align: center; color: var(--warn); font-weight: 700; }
+#setup .req.ok .mark { color: var(--good); }
+#setup .req .text { flex: 1; display: flex; flex-direction: column; min-width: 0; gap: .15rem; }
+#setup .req .name { font-weight: 600; }
+#setup .req .why, #setup .req .state, #setup .req .note { color: var(--dim); font-size: .82rem; }
+#setup .req button { flex: none; font-size: .82rem; }
+#setup .manual { display: grid; grid-template-columns: 1fr auto; gap: .3rem .5rem; align-items: center; margin-top: .25rem; }
+#setup .manual .note { grid-column: 1 / -1; }
+#setup .manual code { font: 12.5px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; overflow-x: auto; white-space: nowrap; user-select: all; }
+#setup-log { margin: .7rem 1.1rem 0; max-height: 12rem; overflow: auto; padding: .5rem .6rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 11.5px/1.45 var(--mono); color: var(--dim); white-space: pre-wrap; }
+#setup .foot { display: flex; align-items: center; gap: .5rem; padding: .7rem 1.1rem .9rem; margin-top: .7rem; border-top: 1px solid var(--line); }
+#setup-status { font-size: .85rem; color: var(--dim); }
+#setup-status.good { color: var(--good); }
+#setup-status.bad { color: var(--bad); }
+
 /* ---- projects ---- */
 #projects { left: .9rem; width: min(26rem, calc(100vw - 1.8rem)); }
 #project-name-row { display: flex; align-items: center; gap: .5rem; padding: .5rem .8rem; border-bottom: 1px solid var(--line); }

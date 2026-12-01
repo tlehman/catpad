@@ -25,6 +25,7 @@
   <button id="history-btn" type="button" aria-expanded="false" aria-controls="history" title="Commits of the whole pad: the notes, the Lean, the conversation and the diagrams together">History</button>
   <span id="status" class="pill">connecting</span>
 </header>
+<div id="setup-bar" role="status" hidden><span class="what"></span><button type="button" class="primary" id="setup-open">Set up…</button></div>
 <main>
   <section id="idea">
     <div class="pane-head"><span class="label">Notes</span><span class="note">any notation, the agent reads it</span></div>
@@ -77,6 +78,16 @@
     <div id="inspector"><p class="hint">Click an object, an arrow or a ⟳ in a diagram. Or put the cursor on a definition in the code.</p></div>
   </section>
 </main>
+<dialog id="setup" aria-labelledby="setup-title">
+  <div class="head">
+    <h2 id="setup-title">Set up catpad</h2>
+    <button type="button" class="x" id="setup-close" aria-label="Close">×</button>
+  </div>
+  <p class="lede">catpad checks your Lean with Lean itself and draws your diagrams with TeX, so those have to be on this computer. Install what is missing here: nothing is installed until you press Install.</p>
+  <div id="setup-items"></div>
+  <pre id="setup-log" hidden></pre>
+  <div class="foot"><span id="setup-status" role="status"></span><span class="grow"></span><button type="button" id="setup-done" class="primary">Done</button></div>
+</dialog>
 <dialog id="connect" aria-labelledby="connect-title">
   <form method="dialog" id="connect-form">
     <div class="head">

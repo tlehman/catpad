@@ -31,7 +31,7 @@ GenericName=Category theory notepad
 Comment=Notes, an agent, checked Lean 4 and drawn diagrams, kept in sync
 Exec=catpad %F
 Icon=catpad
-Categories=Education;Science;Math;
+Categories=Education;Math;
 Terminal=false
 StartupWMClass=catpad
 EOF

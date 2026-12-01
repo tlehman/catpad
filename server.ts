@@ -55,6 +55,8 @@ import { Agent, BACKENDS, probeAgents, readPrompt, readTemplate, settingsForPage
 import { applyOp, diagramHead, itemLine, resolveRequest, type Item, type Op, type Spec } from "./draw";
 import { History, type Check, type Kind } from "./history";
 import { DATA, IN_APP, ROOT, VERSION } from "./paths";
+// First, so the tools it installed (DATA/bin, ~/.elan/bin) are on PATH before Lean starts.
+import { install as installTool, requirements } from "./setup";
 import { parseProject, Projects, serializeProject, type ProjectInfo } from "./projects";
 import { Updates } from "./update";
 import { diagramState, machine, stateOf, tallyText } from "./web/machine.js";
@@ -1409,6 +1411,7 @@ Bun.serve({
       ws.send(JSON.stringify(projectNow()));
       ws.send(JSON.stringify(historyNow()));
       ws.send(JSON.stringify({ type: "update", ...updates.status() }));
+      ws.send(JSON.stringify({ type: "setup", items: requirements() }));
     },
     close(ws) {
       sockets.delete(ws);
@@ -1513,6 +1516,15 @@ Bun.serve({
         const c = choiceOf(m.choice);
         const r = !c ? { ok: false, text: "That is not an agent catpad knows." } : m.type === "agent-test" ? await testChoice(c) : await connectAgent(c);
         ws.send(JSON.stringify({ type: m.type, ...r }));
+      } else if (m.type === "setup-check") {
+        ws.send(JSON.stringify({ type: "setup", items: requirements() }));
+      } else if (m.type === "setup-install" && typeof m.id === "string") {
+        // The installer's output goes to the page that asked, line by line.
+        const err = await installTool(m.id, (line) => ws.send(JSON.stringify({ type: "setup-log", id: m.id, line })));
+        broadcast({ type: "setup", items: requirements(), done: m.id, error: err });
+        // With Lean there now, start it; with TeX or poppler there, the pages check again and the diagrams draw.
+        if (!err && m.id === "lean" && !lean.ready) await lean.start();
+        if (!err) broadcast({ type: "status", ready: lean.ready, error: lean.error });
       } else if (m.type === "zoom" && ["in", "out", "reset"].includes(m.step)) {
         // The app's window zooms (src/main/index.ts). A browser zooms by itself.
         if ((ws.data as any)?.window === "app") host?.zoom?.(m.step);
