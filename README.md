@@ -26,7 +26,7 @@ On the diagrams, each part is bound to a Lean term:
 
 ## Install
 
-catpad is a desktop app for macOS (Apple silicon) and Linux (x86-64). One line installs the newest release:
+catpad is a desktop app for macOS (Apple silicon), Linux (x86-64) and Windows (x86-64). On macOS and Linux, one line installs the newest release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install.sh | sh
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install
 
 On macOS this puts catpad in Applications and opens it. On Linux it unpacks the AppImage into `~/.local/share/catpad`, so it needs no FUSE, and adds catpad to your applications menu and to `~/.local/bin`. The script is [scripts/install.sh](scripts/install.sh "the installer"), short enough to read before you run it. Run it again to reinstall. After that the app updates itself.
 
-The first time catpad starts, it checks for what it needs on the machine, Lean (elan), tectonic and poppler, and offers to install what is missing. Then it downloads Mathlib's prebuilt cache, several GB, once.
+The first time catpad starts, it fetches what it needs by itself and shows its progress: Lean (elan), and the tools that draw the diagrams (tectonic and poppler). They go into catpad's own folders, so nothing asks for a password or a terminal, and a Lean you already have is used as it is. Then it downloads Mathlib's prebuilt cache, several GB, once. Expect the first start to take a while on a slow connection. After that, catpad starts at once.
 
 ### Or download it
 
@@ -42,6 +42,8 @@ Each [release](https://github.com/tlehman/catpad/releases/latest "the newest rel
 
 - `catpad-macos-arm64.dmg`: open it and drag catpad to Applications. The app is not signed with an Apple Developer ID yet, so the first time it is blocked: open System Settings → Privacy & Security, and press Open Anyway next to catpad. The one-line installer above does not ask, because the files it downloads are not quarantined.
 - `catpad-x86_64.AppImage`: `chmod +x catpad-x86_64.AppImage`, then run it. It carries its own Chromium, so it needs nothing from the distribution but glibc 2.36 or newer (Debian 12, Ubuntu 23.04, Fedora 37 and later) and FUSE 2 (`libfuse2`, or `libfuse2t64` on Ubuntu 24.04). Without FUSE, run it with `--appimage-extract-and-run`, or use the installer.
+
+- `catpad-windows-x64-setup.zip` (Windows 10 or 11): unzip it and run the installer inside. The installer is not signed yet, so Windows SmartScreen may say it protected your PC: press More info, then Run anyway. catpad then lives in your Start menu.
 
 Each release also has the full build log for each platform and `SHA256SUMS`.
 
@@ -278,7 +280,7 @@ Two of these gate drawing. A diagram can be drawn in only when the editor and Le
 - The server listens on 127.0.0.1 only.
 - Its WebSocket only accepts its own page.
 - The MCP endpoint refuses browser-originated requests.
-- Lean is sandboxed, because `#eval` in the buffer can run IO. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
+- Lean is sandboxed on macOS and Linux, because `#eval` in the buffer can run IO. Windows has no sandbox for it yet, so there a pad's `#eval` can do what you can. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
 
 ## Projects
 
@@ -325,7 +327,7 @@ catpad is also an [Electrobun](https://electrobun.dev "Electrobun: desktop apps 
 - a menu bar on macOS: File (New Project ⌘N, Open Example, Import ⌘O, Export ⌘E, Projects ⌘P, History ⌘Y), Edit, AI (Connect Your Agent ⌘K, Formalize, Explore, Draw, Stop, New Conversation), View (Zoom In ⌘=, Zoom Out ⌘−, Actual Size ⌘0, show or hide the notes ⌘B) and Window. Its commands go to the app's own window, which does what its buttons do. In a browser, and in the app on Linux, the page has the same File, AI and View menus in its header
 - zoom: the webview's own page zoom, so the text and the diagrams grow together and stay lined up. It is kept across launches
 
-The app does not bring Lean, tectonic or poppler with it: they are large, and they are programs of their own. "Set up catpad", which opens by itself when one is missing, installs elan and tectonic with their own installers, poppler with Homebrew on macOS, and shows the command to run on Linux, where poppler needs your password. `setup.ts` has the list.
+The app does not bring Lean, tectonic or poppler with it: they are large, and they are programs of their own. It fetches them on its first start instead, without asking for a password: elan from its own GitHub release into `~/.elan` (where a Lean you already have lives), and tectonic and poppler from [conda-forge](https://conda-forge.org "conda-forge: prebuilt packages for every platform") by [micromamba](https://mamba.readthedocs.io/en/latest/user_guide/micromamba.html "micromamba, a single-binary package installer") into `tools/` in the data directory. "Set up catpad" opens by itself and shows the progress. On Linux it also recommends bubblewrap, Lean's sandbox, which needs your password, so it shows the command; catpad works without it. `setup.ts` has the list, and `scripts/setup-check.ts` runs it on a clean machine of each platform before every release.
 
 The icon is a commuting triangle in Functorial's style: a black rounded square and a heavy white mark with Computer Modern arrowheads, the heads taken from Functorial's ⟹. `scripts/icon.ts` draws it, and writes the macOS icon set, the Linux icon and the favicons.
 
@@ -335,7 +337,7 @@ bun run app      # build and run it from this checkout
 bun run build    # package it for this machine: the app and its installer in artifacts/
 ```
 
-Electrobun's toolchain comes through [Hutch](https://docs.electrobun.dev/electrobun/guides/hutch/ "Hutch, Electrobun's build tool"), which the `electrobun` package fetches the first time it runs. It builds for the machine it runs on: macOS on a Mac, Linux on Linux.
+Electrobun's toolchain comes through [Hutch](https://docs.electrobun.dev/electrobun/guides/hutch/ "Hutch, Electrobun's build tool"), which the `electrobun` package fetches the first time it runs. It builds for the machine it runs on: macOS on a Mac, Linux on Linux, Windows on Windows.
 
 ## Releases and updates
 
@@ -346,7 +348,7 @@ bun run release patch     # 0.1.0 → 0.1.1   (minor, major, or an exact version
 git push origin main v0.1.1
 ```
 
-`scripts/release.ts` checks that the tree is clean and on main, writes the version and the changelog entry, commits, and tags. `--dry-run` shows the entry and changes nothing. Pushing the tag starts `.github/workflows/release.yml`, which builds the app on macOS (Apple silicon) and Linux (x86-64, on Ubuntu 24.04, with Chromium inside), wraps the Linux build as an AppImage (`scripts/appimage.sh`), starts each packaged app and checks that catpad answers (`scripts/smoke.sh`), and only then publishes the release: the DMG, the AppImage, the update bundles, each platform's full build log and `SHA256SUMS`. A version with a pre-release suffix is published as a pre-release. Actions → Release → Run workflow builds and checks without publishing.
+`scripts/release.ts` checks that the tree is clean and on main, writes the version and the changelog entry, commits, and tags. `--dry-run` shows the entry and changes nothing. Pushing the tag starts `.github/workflows/release.yml`, which builds the app on macOS (Apple silicon), Linux (x86-64, on Ubuntu 24.04, with Chromium inside) and Windows (x86-64, with the system's WebView2), wraps the Linux build as an AppImage (`scripts/appimage.sh`), starts each packaged app and checks that catpad answers (`scripts/smoke.sh`), runs first-start setup on each platform (`scripts/setup-check.ts`), and only then publishes the release: the DMG, the AppImage, the Windows installer, the update bundles, each platform's full build log and `SHA256SUMS`. A version with a pre-release suffix is published as a pre-release. Actions → Release → Run workflow builds and checks without publishing.
 
 ### Signing for macOS
 

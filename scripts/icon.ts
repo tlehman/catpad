@@ -10,6 +10,7 @@
 //   assets/icon-app.svg          the macOS app icon: the same square on Apple's grid, with its margin
 //   icon.iconset/                the macOS app icon at every size (electrobun.config.ts: mac.icons)
 //   assets/icon-512.png          the Linux app icon (linux.icon)
+//   assets/icon-256.png          the Windows app icon (win.icon: at most 256 px)
 //   web/favicon.svg, web/favicon-32.png, web/favicon-192.png
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -117,6 +118,7 @@ for (const s of [16, 32, 128, 256, 512]) {
   render(join(ROOT, "assets/icon-app.svg"), s * 2, join(set, `icon_${s}x${s}@2x.png`));
 }
 render(join(ROOT, "assets/icon.svg"), 512, join(ROOT, "assets/icon-512.png"));
+render(join(ROOT, "assets/icon.svg"), 256, join(ROOT, "assets/icon-256.png"));
 render(join(ROOT, "assets/icon.svg"), 32, join(ROOT, "web/favicon-32.png"));
 render(join(ROOT, "assets/icon.svg"), 192, join(ROOT, "web/favicon-192.png"));
-console.log("icon: wrote assets/icon.svg, assets/icon-app.svg, icon.iconset/, assets/icon-512.png, web/favicon*");
+console.log("icon: wrote assets/icon.svg, assets/icon-app.svg, icon.iconset/, assets/icon-512.png, assets/icon-256.png, web/favicon*");

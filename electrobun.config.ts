@@ -47,7 +47,7 @@ export default {
     },
     win: {
       // The system's WebView2 (in every Windows 10 and 11), so the download stays small.
-      icon: "assets/icon-512.png",
+      icon: "assets/icon-256.png", // Windows icons are 256 px at most
     },
     linux: {
       // Chromium (CEF) comes inside the app, so it runs on any distribution

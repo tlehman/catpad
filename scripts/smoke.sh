@@ -25,8 +25,15 @@ echo "--- listening before"; listening
 [ "$os" = windows ] || set -m
 case "$os" in
   linux)
+    # A display of its own that outlives the AppImage: on a first start the
+    # AppImage hands over to Electrobun's installer, which starts the app
+    # detached and exits (xvfb-run would take the display away with it).
+    Xvfb :99 -screen 0 1600x1000x24 >/dev/null 2>&1 &
+    xvfb=$!
+    export DISPLAY=:99
+    sleep 2
     # FUSE is not there on CI, so the AppImage unpacks itself and runs.
-    APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a artifacts/catpad-x86_64.AppImage >"$log" 2>&1 &
+    APPIMAGE_EXTRACT_AND_RUN=1 artifacts/catpad-x86_64.AppImage >"$log" 2>&1 &
     ;;
   macos)
     app=$(ls -d build/stable-macos-*/*.app | head -1)
@@ -69,6 +76,9 @@ if [ "$os" = windows ]; then
   taskkill //F //IM launcher.exe >/dev/null 2>&1 || true
 else
   kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+  # The app the installer started may be in a group of its own.
+  pkill -f "inc.functorial.catpad/stable/app/bin" 2>/dev/null || true
+  [ -n "${xvfb:-}" ] && kill "$xvfb" 2>/dev/null || true
 fi
 if [ -z "$ok" ]; then echo "smoke: the app did not answer on port $port" >&2; exit 1; fi
 echo "smoke: /api/status → $ok"

@@ -131,8 +131,10 @@ async function installLean(log: Log): Promise<void> {
   const tmp = mkdtempSync(join(tmpdir(), "catpad-elan-"));
   try {
     await download(`https://github.com/leanprover/elan/releases/latest/download/${archive}`, join(tmp, archive), log);
-    // tar reads .tar.gz everywhere, and .zip on Windows (bsdtar, there since Windows 10).
-    if ((await run(["tar", "-xf", archive], log, { cwd: tmp })) !== 0) throw new Error(`could not unpack ${archive}`);
+    // tar reads .tar.gz everywhere. Windows' own tar (bsdtar, there since Windows 10)
+    // reads .zip too; a GNU tar earlier on PATH (Git's) does not, so it is named in full.
+    const tar = WIN ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+    if ((await run([tar, "-xf", archive], log, { cwd: tmp })) !== 0) throw new Error(`could not unpack ${archive}`);
     const init = join(tmp, `elan-init${EXE}`);
     if (!WIN) chmodSync(init, 0o755);
     // No default toolchain: the Lean project's lean-toolchain picks one, and elan fetches it on first use.
