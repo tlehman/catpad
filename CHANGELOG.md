@@ -2,6 +2,19 @@
 
 Every release of catpad, newest first. `scripts/release.ts` writes an entry when it cuts one; the release workflow attaches each platform's full build log and the files' SHA-256 sums to the GitHub release.
 
+## v0.2.0 (2026-12-01)
+
+Cut from `d425a19`, 8 commits since v0.1.0.
+
+- Smoke test on Windows: start the installed app as its shortcut does (`de14497`)
+- Windows: one-line PowerShell installer; smoke test unpacks the zip as it does (`82025f7`)
+- Smoke test on Windows: run the installer from the Setup zip, as a user does (`5ccabed`)
+- Windows icon at 256 px; Windows' own tar for zips; smoke test keeps its display while the installer hands over (`42dce06`)
+- Release: Windows build; first start installs Lean and the diagram tools by itself; Linux starts once (`2b46661`)
+- App: record each start of its code; smoke test prints it (`a81ecee`)
+- App: a second copy in the same process takes over when the first is gone (`1a91711`)
+- One server per data directory; atomic writes never share a temporary file (`4f06068`)
+
 ## v0.1.0 (2026-12-01)
 
 Cut from `dc0f5c7`, the first release.
