@@ -97,6 +97,26 @@ process.env.PORT ||= String(freePort(8792));
 
 // ---------- the server, and the window ----------
 
+// One server per data directory (lock.ts). A copy that finds the lock taken
+// stands down: quietly when it is another copy of this code in this same
+// process, with a word to the user when catpad is already open.
+const { claim } = await import("../../lock");
+const { isMainThread, threadId } = await import("worker_threads");
+const claimed = claim(DATA, Number(process.env.PORT));
+console.log(`catpad: pid ${process.pid}, ${isMainThread ? "main thread" : `worker ${threadId}`}, ${claimed.ok ? "runs the server" : "stands down"}`);
+if (!claimed.ok) {
+  if (!claimed.here) {
+    await Utils.showMessageBox({
+      type: "info",
+      title: "catpad is already open",
+      message: "catpad is already open.",
+      detail: `Another catpad (process ${claimed.pid}) is working on the projects in ${DATA}. Use its window, or quit it first.`,
+    });
+    Utils.quit();
+  }
+  await new Promise(() => {}); // nothing more for this copy to do
+}
+
 const server = await import("../../server");
 
 // ---------- the menu bar ----------

@@ -57,6 +57,7 @@ import { History, type Check, type Kind } from "./history";
 import { DATA, IN_APP, ROOT, VERSION } from "./paths";
 // First, so the tools it installed (DATA/bin, ~/.elan/bin) are on PATH before Lean starts.
 import { install as installTool, requirements } from "./setup";
+import { claim } from "./lock";
 import { parseProject, Projects, serializeProject, type ProjectInfo } from "./projects";
 import { Updates } from "./update";
 import { diagramState, machine, stateOf, tallyText } from "./web/machine.js";
@@ -67,6 +68,16 @@ const CACHE = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "cat
 // Whether catpad fetches Mathlib itself when the Lean project has none. The
 // app does, since nobody runs run.sh for it.
 const AUTO_SETUP = process.env.CATPAD_AUTO_SETUP ? process.env.CATPAD_AUTO_SETUP !== "0" : IN_APP;
+
+// One server per data directory (lock.ts). The app's main process claims it
+// before it loads this file; run from source, this file does.
+if (!IN_APP) {
+  const c = claim(DATA, PORT);
+  if (!c.ok) {
+    console.error(`catpad is already running on the projects in ${DATA} (process ${c.pid}${c.port ? `, http://127.0.0.1:${c.port}/` : ""}). Stop it first, or set CATPAD_DATA to another directory.`);
+    process.exit(1);
+  }
+}
 const DEBUG = !!process.env.CATPAD_DEBUG && process.env.CATPAD_DEBUG !== "0";
 const BWRAP = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";

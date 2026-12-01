@@ -41,9 +41,11 @@ export function serializeProject(p: { name: string; notes: string; code: string 
 }
 
 // Writes `path` whole or not at all: a crash mid-write leaves the old file.
+// The temporary file is this write's own, so two writers never share one.
 function writeAtomic(path: string, text: string) {
-  writeFileSync(path + ".part", text);
-  renameSync(path + ".part", path);
+  const part = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.part`;
+  writeFileSync(part, text);
+  renameSync(part, path);
 }
 
 export class Projects {
