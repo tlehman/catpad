@@ -78,4 +78,12 @@ if [ "${CATPAD_DRY_RUN:-0}" = 1 ]; then
   exit 0
 fi
 echo "catpad: visit http://127.0.0.1:${PORT:-8792}/"
-exec bun server.ts
+# The server exits with 75 when it has updated itself (update.ts) and wants
+# to be started again on the new code. Anything else ends catpad.
+export CATPAD_SUPERVISED=1
+while :; do
+  status=0
+  bun server.ts || status=$?
+  if [ "$status" != 75 ]; then exit "$status"; fi
+  echo "catpad: updated, starting again"
+done

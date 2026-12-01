@@ -13,11 +13,13 @@
 <header>
   <button id="collapse" type="button" title="Hide the notes and the agent">◂ Notes</button>
   <h1>catpad</h1>
-  <span class="sub">category theory notepad</span>
+  <button id="version" class="sub" type="button" title="Check for a newer catpad"></button>
+  <nav id="menubar" aria-label="Menus" hidden></nav>
+  <button id="project-btn" type="button" aria-expanded="false" aria-controls="projects">Project</button>
   <span class="grow"></span>
+  <button id="update-btn" type="button" class="primary" hidden></button>
   <span id="agent-pill" class="pill busy" hidden>agent working</span>
-  <button id="history-btn" type="button" aria-expanded="false" title="Commits of the whole pad: the notes, the Lean, the conversation and the diagrams together">History</button>
-  <button id="reset" type="button" title="Throw away your notes and your Lean edits and load the example again">Reset to example</button>
+  <button id="history-btn" type="button" aria-expanded="false" aria-controls="history" title="Commits of the whole pad: the notes, the Lean, the conversation and the diagrams together">History</button>
   <span id="status" class="pill">connecting</span>
 </header>
 <main>
@@ -31,7 +33,7 @@
       <button type="button" data-quick="draw" title="Draw or redraw diagrams for what the Lean says now">Draw</button>
     </div>
     <div id="agent">
-      <div class="pane-head"><span class="label">Agent</span><span id="backend" class="note">connecting</span><span class="grow"></span><button id="new-chat" type="button" title="Forget this conversation and start another">New conversation</button></div>
+      <div class="pane-head"><span class="label">Agent</span><span id="backend" class="note">connecting</span><span class="grow"></span><button id="connect-btn" type="button" title="Choose what runs the agent: Claude Code, Codex, a local model or the Functorial Agent">Connect…</button><button id="new-chat" type="button" title="Forget this conversation and start another">New conversation</button></div>
       <div id="log" aria-live="polite"></div>
       <div id="working" role="status" hidden><span class="dot"></span>Agent is working</div>
       <div id="composer">
@@ -72,7 +74,37 @@
     <div id="inspector"><p class="hint">Click an object, an arrow or a ⟳ in a diagram. Or put the cursor on a definition in the code.</p></div>
   </section>
 </main>
-<aside id="history" hidden aria-label="History">
+<dialog id="connect" aria-labelledby="connect-title">
+  <form method="dialog" id="connect-form">
+    <div class="head">
+      <h2 id="connect-title">Connect your agent</h2>
+      <button type="button" class="x" id="connect-close" aria-label="Close">×</button>
+    </div>
+    <p class="lede">The agent reads your notes, writes the Lean, fixes what Lean rejects, and draws the diagrams. Choose what runs it.</p>
+    <div id="connect-options" role="radiogroup" aria-label="Agent"></div>
+    <div id="connect-detail"></div>
+    <div class="foot">
+      <span id="connect-status" role="status"></span>
+      <span class="grow"></span>
+      <button type="button" id="connect-test">Test</button>
+      <button type="submit" id="connect-go" class="primary">Connect</button>
+    </div>
+  </form>
+</dialog>
+<aside id="projects" class="panel" hidden aria-label="Projects">
+  <div class="pane-head"><span class="label">Project</span><span class="note">its notes, its Lean, its history</span></div>
+  <label id="project-name-row"><span>Name</span><input id="project-name" type="text" maxlength="80" autocomplete="off" spellcheck="false" aria-label="Project name"></label>
+  <div class="actions">
+    <button id="project-new" type="button" class="primary" title="Start an empty project and open it. The project open now is saved first.">New project</button>
+    <button id="project-example" type="button" title="Open a copy of the example: a Fibonacci identity that is a Plücker relation">Open example</button>
+    <button id="project-import" type="button" title="Open a .catpad file as a new project">Import…</button>
+    <button id="project-export" type="button" title="Save this project as a .catpad file">Export</button>
+    <input id="project-file" type="file" accept=".catpad,application/json" hidden>
+  </div>
+  <div class="pane-head"><span class="label">All projects</span></div>
+  <div id="project-list"></div>
+</aside>
+<aside id="history" class="panel" hidden aria-label="History">
   <div class="pane-head"><span class="label">History</span><span class="note">notes, Lean, conversation and diagrams, committed together</span></div>
   <form id="commit-form">
     <input id="commit-msg" type="text" maxlength="200" autocomplete="off" aria-label="Commit message" placeholder="Commit message (optional)">

@@ -38,9 +38,10 @@
 // history hears of it. The states everything here can be in are named in
 // web/machine.js.
 //
-//   CATPAD_LEAN_DIR   a built Lake project with Mathlib (default ./lean)
+//   CATPAD_LEAN_DIR   a built Lake project with Mathlib (default ./lean, or
+//                     DATA/lean in the desktop app, which sets it up itself)
 //   CATPAD_SANDBOX=0  run Lean without a sandbox (bwrap on Linux, sandbox-exec on macOS)
-//   CATPAD_DB         the history's SQLite database (default ./catpad.db)
+//   CATPAD_DATA       the projects and their histories (see paths.ts)
 //   CATPAD_DEBUG=1    log what the language server and the agent report
 //   LEAN_TIMEOUT_MS   how long one check may take (60000)
 //   PORT              8792
@@ -49,17 +50,21 @@ import { spawn, type Subprocess } from "bun";
 import { createHash } from "crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { join } from "path";
-import { Agent, readPrompt, readTemplate, TOOLS, TOOL_NAMES, type AgentEvent, type Selection, type ToolResult } from "./agent";
+import { basename, join } from "path";
+import { Agent, BACKENDS, probeAgents, readPrompt, readTemplate, settingsForPage, testChoice, TOOLS, TOOL_NAMES, type AgentChoice, type AgentEvent, type Selection, type ToolResult } from "./agent";
 import { applyOp, diagramHead, itemLine, resolveRequest, type Item, type Op, type Spec } from "./draw";
 import { History, type Check, type Kind } from "./history";
+import { DATA, IN_APP, ROOT, VERSION } from "./paths";
+import { parseProject, Projects, serializeProject, type ProjectInfo } from "./projects";
+import { Updates } from "./update";
 import { diagramState, machine, stateOf, tallyText } from "./web/machine.js";
 
-const HERE = import.meta.dir;
-const LEAN_DIR = process.env.CATPAD_LEAN_DIR || join(HERE, "lean");
+const LEAN_DIR = process.env.CATPAD_LEAN_DIR || (IN_APP ? join(DATA, "lean") : join(ROOT, "lean"));
 const PORT = Number(process.env.PORT ?? 8792);
 const CACHE = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "catpad");
-const DB = process.env.CATPAD_DB || join(HERE, "catpad.db");
+// Whether catpad fetches Mathlib itself when the Lean project has none. The
+// app does, since nobody runs run.sh for it.
+const AUTO_SETUP = process.env.CATPAD_AUTO_SETUP ? process.env.CATPAD_AUTO_SETUP !== "0" : IN_APP;
 const DEBUG = !!process.env.CATPAD_DEBUG && process.env.CATPAD_DEBUG !== "0";
 const BWRAP = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -84,12 +89,43 @@ const HEADER = "import Mathlib import Diagram\n";
 
 interface LeanEnv { leanPath: string; sysroot: string; prelude: string }
 
+// What Lean is doing while it is neither ready nor failed, for the page to say.
+let leanNote: string | null = null;
+
+// Fetches Mathlib into the Lean project: `lake update`, whose post-update hook
+// downloads Mathlib's prebuilt cache (several GB, once). A project directory
+// that does not exist yet is made from the lakefile and toolchain catpad ships.
+async function setupLean() {
+  mkdirSync(LEAN_DIR, { recursive: true });
+  if (!existsSync(join(LEAN_DIR, "lakefile.lean")))
+    for (const f of ["lakefile.toml", "lean-toolchain"]) if (!existsSync(join(LEAN_DIR, f))) copyFileSync(join(ROOT, "lean", f), join(LEAN_DIR, f));
+  leanNote = "Setting up Lean: downloading Mathlib and its cache (several GB, once)";
+  console.log(`lean: running lake update in ${LEAN_DIR}. ${leanNote}.`);
+  const p = spawn(["lake", "update"], { cwd: LEAN_DIR, stdout: "pipe", stderr: "pipe" });
+  const tail: string[] = [];
+  const watch = async (s: ReadableStream<Uint8Array>) => {
+    const dec = new TextDecoder();
+    for await (const chunk of s) for (const line of dec.decode(chunk, { stream: true }).split(/\r|\n/)) {
+      if (!line.trim()) continue;
+      tail.push(line);
+      if (tail.length > 20) tail.shift();
+      leanNote = `Setting up Lean (once): ${line.trim().slice(0, 120)}`;
+    }
+  };
+  await Promise.all([watch(p.stdout), watch(p.stderr)]);
+  const code = await p.exited;
+  leanNote = null;
+  if (code !== 0) throw new Error(`lake update failed in ${LEAN_DIR}:\n${tail.join("\n")}`);
+}
+
 // LEAN_PATH and the toolchain as Lake sets them for the project, plus
 // lean/Prelude.lean compiled to a module named Diagram (once per version of it).
 async function leanEnv(): Promise<LeanEnv> {
   const setup = `cd ${LEAN_DIR} && lake exe cache get && lake build`;
+  const hasLakefile = () => ["lakefile.toml", "lakefile.lean"].some((f) => existsSync(join(LEAN_DIR, f)));
+  if (AUTO_SETUP && (!hasLakefile() || !existsSync(join(LEAN_DIR, ".lake/packages/mathlib")))) await setupLean();
   if (!existsSync(LEAN_DIR)) throw new Error(`The Lean project ${LEAN_DIR} does not exist. Set CATPAD_LEAN_DIR to a Lake project with Mathlib built.`);
-  if (!["lakefile.toml", "lakefile.lean"].some((f) => existsSync(join(LEAN_DIR, f))))
+  if (!hasLakefile())
     throw new Error(`${LEAN_DIR} has no lakefile, so it is not a Lake project. Set CATPAD_LEAN_DIR to a Lake project with Mathlib built.`);
   // Without this check `lake env` would start cloning Mathlib, silently, for many minutes.
   if (!existsSync(join(LEAN_DIR, ".lake/packages/mathlib")))
@@ -100,11 +136,11 @@ async function leanEnv(): Promise<LeanEnv> {
   const [leanPath, sysroot] = text.split("\n");
   if (!leanPath.split(":").some((d) => d && existsSync(join(d, "Mathlib.olean"))))
     throw new Error(`Mathlib is not built in ${LEAN_DIR} (no Mathlib.olean on its LEAN_PATH). Run: ${setup}`);
-  const src = readFileSync(join(HERE, "lean/Prelude.lean"), "utf8");
+  const src = readFileSync(join(ROOT, "lean/Prelude.lean"), "utf8");
   const prelude = join(CACHE, "lean", sha(src + leanPath + sysroot));
   if (!existsSync(join(prelude, "Diagram.olean"))) {
     mkdirSync(prelude, { recursive: true });
-    copyFileSync(join(HERE, "lean/Prelude.lean"), join(prelude, "Diagram.lean"));
+    copyFileSync(join(ROOT, "lean/Prelude.lean"), join(prelude, "Diagram.lean"));
     const t = Date.now();
     console.log("lean: compiling the prelude (once per version of it)...");
     const c = spawn([join(sysroot, "bin/lean"), "-o", "Diagram.olean.part", "-i", "Diagram.ilean", "Diagram.lean"], { cwd: prelude, env: { LEAN_PATH: leanPath, LEAN_SYSROOT: sysroot, PATH: `${sysroot}/bin:/usr/bin` }, stdout: "pipe", stderr: "pipe" });
@@ -590,13 +626,14 @@ function render(src: string): Promise<Rendered> {
 
 const MARK = "⟦diagram⟧";
 const lean = new Lean();
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-  process.on(sig, () => {
-    agent.stop();
-    lean.stop();
-    process.exit(0);
-  });
-}
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => process.exit(0));
+// However the process ends (a signal, the app quitting, an update restarting
+// it), the pad is written to its project and Lean goes with it.
+process.on("exit", () => {
+  try { persistNow(); } catch {}
+  agent.stop();
+  lean.stop();
+});
 lean.start();
 
 // One finished check of one version of the buffer.
@@ -643,6 +680,7 @@ function setCode(code: string, by: By, more: { title?: string; what?: string; fo
   const changed = code !== pad.code || !pad.known;
   pad.code = code;
   pad.known = true;
+  if (changed) persistSoon();
   if (by === "agent") pad.agentSeen = code;
   if (by === "diagram" && more.what) {
     pad.drawn.push(`${JSON.stringify(more.title ?? "")}: ${more.what}`);
@@ -1006,7 +1044,8 @@ const agent = new Agent({
 // not committed yet is committed before anything replaces it: before a turn
 // starts, before a new conversation, before a restore.
 
-const history = new History(DB);
+// The open project's history. Each project has its own (projects.ts).
+let history!: History;
 const IDLE_MS = 20000; // how long after the last edit an edit commits itself
 
 // What Lean and TeX made of the buffer as it is now, if they have finished.
@@ -1106,23 +1145,169 @@ function checkout(id: string): string | null {
   history.checkout(id);
   pad.notes = t.notes;
   setCode(t.code, "restore");
+  persistSoon();
   agent.restore(t.log as AgentEvent[], t.agent);
   broadcast({ type: "restore", id, notes: t.notes, code: t.code, log: agent.log, check: t.check });
   announce();
   return null;
 }
 
-// The pad starts where it was left: HEAD's conversation, notes and buffer.
-// A page that connects brings its own notes and buffer, and those win.
-{
-  const t = history.head && history.get(history.head);
-  if (t) {
-    pad.notes = t.notes;
-    pad.code = t.code;
-    pad.known = true;
-    agent.restore(t.log as AgentEvent[], t.agent);
-  }
+// ---------- projects ----------
+//
+// The pad is always one project's (projects.ts). Its file is what the pad is
+// now, written a moment after every change; its history is the commits above.
+// Opening another project commits and writes this one first, so switching
+// loses nothing, and then puts the other one's notes, buffer, conversation and
+// agent context in place, the way a checkout does.
+
+const projects = new Projects(DATA);
+const EXAMPLE = join(ROOT, "examples", "fib-plucker.catpad");
+let project!: ProjectInfo;
+
+let persistTimer: Timer | undefined;
+function persistNow() {
+  clearTimeout(persistTimer);
+  if (!project || !pad.known) return;
+  try { projects.write(project.id, { notes: pad.notes, code: pad.code }); }
+  catch (e: any) { console.error(`projects: could not save ${project.id}: ${e?.message ?? e}`); }
 }
+function persistSoon() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(persistNow, 800);
+}
+
+const projectNow = () => ({ type: "projects", current: project, projects: projects.list(), example: existsSync(EXAMPLE) });
+
+// Makes project `id` the pad. Nothing is broadcast: the caller tells the pages.
+function load(id: string) {
+  const file = projects.read(id);
+  history?.close();
+  history = new History(projects.dbPath(id));
+  projects.current = id;
+  project = { id, name: file.name, updated: Date.now() };
+  const t = history.head ? history.get(history.head) : null;
+  // The file is newer than HEAD (edits commit after a pause). A project that
+  // came from an older catpad has an empty file and all of it in its history.
+  const fromHistory = !!t && !file.notes && !file.code;
+  pad.notes = fromHistory ? t!.notes : file.notes;
+  pad.code = fromHistory ? t!.code : file.code;
+  pad.known = true;
+  pad.last = null;
+  pad.agentSeen = null;
+  pad.afterTurn = null;
+  pad.restored = false;
+  pad.drawn = [];
+  pad.uncommitted = [];
+  // HEAD is where the conversation ended, so this is no rewind.
+  agent.restore((t?.log ?? []) as AgentEvent[], t?.agent, false);
+  return t && t.code === pad.code ? t.check : null;
+}
+
+// Commits and saves the open project, then opens `id` and tells every page.
+// Returns why not, or null when it is open.
+function openProject(id: string): string | null {
+  if (agent.busy) return "The agent is working. Stop it first, or wait.";
+  if (!projects.exists(id)) return "That project is gone.";
+  clearTimeout(idle);
+  record("edit");
+  persistNow();
+  const check = load(id);
+  // Which project it is first, so the page's next edits are already marked as this one's.
+  broadcast(projectNow());
+  broadcast({ type: "project", notes: pad.notes, code: pad.code, log: agent.log, check });
+  announce();
+  return null;
+}
+
+// A new project from a project file's text (or an empty one), opened.
+function newProject(p: { name: string; notes: string; code: string } | null): string | null {
+  if (agent.busy) return "The agent is working. Stop it first, or wait.";
+  const made = projects.create(p ?? { name: projects.freshName(), notes: "", code: "" });
+  return openProject(made.id);
+}
+
+function exampleProject(): { name: string; notes: string; code: string } | { error: string } {
+  try { return parseProject(readFileSync(EXAMPLE, "utf8")); } catch (e: any) { return { error: `The example is missing: ${e?.message ?? e}` }; }
+}
+
+// The desktop app's main process lends the server what a page in a webview
+// cannot do well by itself: pick a file, and show one in the file manager.
+interface Host { openFile(): Promise<string | null>; reveal(path: string): void; openUrl(url: string): void }
+// The pages outside catpad that its own pages link to, which the app opens in the system's browser.
+const OPENABLE = ["https://agent.functorial.inc/", "https://github.com/tlehman/catpad/"];
+const host = (globalThis as any).catpadHost as Host | undefined;
+
+// Writes the open project as a .catpad file into Downloads (the app), or hands
+// the page its text to save (a browser). Returns a note for the page.
+function exportProject(ws: any) {
+  persistNow();
+  const text = serializeProject({ name: project.name, notes: pad.notes, code: pad.code });
+  const file = (project.name.replace(/[\/\\:*?"<>|]+/g, "-").trim() || "project") + ".catpad";
+  if (!host) return ws.send(JSON.stringify({ type: "project-file", file, text }));
+  const dir = join(homedir(), "Downloads");
+  mkdirSync(dir, { recursive: true });
+  let path = join(dir, file);
+  for (let n = 2; existsSync(path); n++) path = join(dir, file.replace(/\.catpad$/, ` ${n}.catpad`));
+  writeFileSync(path, text);
+  host.reveal(path);
+  ws.send(JSON.stringify({ type: "project-note", text: `Saved ${basename(path)} in Downloads.` }));
+}
+
+// Where the pad starts: the project open last. The very first time, the
+// example, so there is something to look at; a history from before there were
+// projects becomes a project of its own.
+{
+  projects.adoptLegacy(join(ROOT, "catpad.db"));
+  let id = projects.current ?? projects.list()[0]?.id ?? null;
+  if (!id) {
+    const ex = exampleProject();
+    id = projects.create("error" in ex ? { name: "Untitled", notes: "", code: "" } : ex).id;
+  }
+  load(id);
+}
+
+// ---------- the agent's connection ----------
+//
+// "Connect your agent" (the page) asks what is on this machine, tests a
+// choice, and connects it. The choice is the user's, so it is kept
+// (agent.ts, DATA/agent.json) and wins over the environment from then on.
+
+// A choice as a page sent it, checked field by field.
+function choiceOf(c: any): AgentChoice | null {
+  if (!c || !BACKENDS.includes(c.backend)) return null;
+  const s = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 2000) : undefined);
+  return { backend: c.backend, model: s(c.model), url: s(c.url), key: s(c.key) };
+}
+
+async function connectAgent(c: AgentChoice): Promise<{ ok: boolean; text: string }> {
+  const t = await testChoice(c);
+  if (!t.ok) return t;
+  // A server that was given no model gets its first one, rather than a name it may not know.
+  if ((c.backend === "openai" || c.backend === "functorial") && !c.model && t.models?.length) c = { ...c, model: t.models[0] };
+  const err = agent.connect(c);
+  if (err) return { ok: false, text: err };
+  broadcast({ type: "agent-info", agent: agent.info });
+  return { ok: true, text: c.backend === "none" ? "No agent: you write the Lean." : `Connected: ${agent.info.label}.` };
+}
+
+// ---------- the app's menu ----------
+//
+// The desktop app's menu bar (src/main/index.ts) sends its commands here, and
+// they go to the app's own window only: a browser tab on the same server has
+// its own menus, and New Project must not happen once per open page.
+export function command(name: string) {
+  const s = JSON.stringify({ type: "command", name });
+  for (const ws of sockets) if (ws.data?.window === "app") ws.send(s);
+}
+
+// ---------- updates ----------
+
+const updates = new Updates(
+  (s) => broadcast({ type: "update", ...s }),
+  // Before catpad replaces itself: the pad is committed and written.
+  async () => { clearTimeout(idle); if (!agent.busy) record("edit"); persistNow(); },
+);
+updates.start();
 
 // ---------- MCP ----------
 
@@ -1143,7 +1328,7 @@ async function mcpOne(m: any, own: boolean): Promise<object | null> {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "catpad", version: "0.1.0" },
+        serverInfo: { name: "catpad", version: VERSION },
         // catpad's own Claude Code agent has the prompt as its system prompt already.
         ...(own ? {} : { instructions: readPrompt() }),
       });
@@ -1195,16 +1380,18 @@ Bun.serve({
       // same browser could otherwise open this socket and have code elaborated.
       const origin = req.headers.get("origin");
       if (origin !== `http://127.0.0.1:${PORT}` && origin !== `http://localhost:${PORT}`) return new Response("forbidden", { status: 403 });
-      return server.upgrade(req) ? undefined : new Response("expected a WebSocket", { status: 400 });
+      // `window=app` is the desktop app's own window (src/main/index.ts loads the page so).
+      const data = { window: url.searchParams.get("window") === "app" ? "app" : "page" };
+      return server.upgrade(req, { data } as any) ? undefined : new Response("expected a WebSocket", { status: 400 });
     }
     if (url.pathname === "/mcp") {
       server.timeout(req, 0); // a tool call waits for Lean, which can take a minute
       return mcp(req);
     }
-    if (url.pathname === "/api/status") return Response.json({ ready: lean.ready, error: lean.error, leanDir: LEAN_DIR, sandbox: SANDBOX, agent: agent.info });
+    if (url.pathname === "/api/status") return Response.json({ ready: lean.ready, error: lean.error, note: leanNote, leanDir: LEAN_DIR, sandbox: SANDBOX, agent: agent.info, version: VERSION });
     const path = url.pathname === "/" ? "/web/index.html" : url.pathname.startsWith("/examples/") ? url.pathname : "/web" + url.pathname;
     if (path.includes("..")) return new Response("no", { status: 400 });
-    const file = Bun.file(join(HERE, path));
+    const file = Bun.file(join(ROOT, path));
     if (!(await file.exists())) return new Response("not found", { status: 404 });
     const ext = path.slice(path.lastIndexOf("."));
     return new Response(file, { headers: { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": "no-store" } });
@@ -1215,8 +1402,13 @@ Bun.serve({
     open(ws) {
       sockets.add(ws);
       ws.send(JSON.stringify({ type: "status", ready: lean.ready, error: lean.error }));
-      ws.send(JSON.stringify({ type: "hello", agent: agent.info, log: agent.log, busy: agent.busy, pad: pad.known ? { code: pad.code, notes: pad.notes } : null }));
+      // The server has the pad (it is the open project's), and a page takes it from here.
+      // `menus`: whether this page has the app's native menu bar (macOS), or needs its own.
+      const menus = (ws.data as any)?.window === "app" && !!host && process.platform === "darwin" ? "native" : "page";
+      ws.send(JSON.stringify({ type: "hello", agent: agent.info, log: agent.log, busy: agent.busy, pad: { code: pad.code, notes: pad.notes }, app: !!host, menus }));
+      ws.send(JSON.stringify(projectNow()));
       ws.send(JSON.stringify(historyNow()));
+      ws.send(JSON.stringify({ type: "update", ...updates.status() }));
     },
     close(ws) {
       sockets.delete(ws);
@@ -1226,6 +1418,10 @@ Bun.serve({
       let m: any;
       try { m = JSON.parse(String(raw)); } catch { return; }
       const pos = (): Pos | null => (Number.isInteger(m.line) && Number.isInteger(m.ch) && m.line >= 0 && m.ch >= 0 ? { line: m.line, ch: m.ch } : null);
+      // A page's edits say which project they are edits of. One sent before the
+      // page heard that another project was opened belongs to the one that was
+      // left, and must not land in this one.
+      if ((m.type === "check" || m.type === "notes" || m.type === "draw") && m.project != null && m.project !== project.id) return;
       if (m.type === "check" && typeof m.code === "string") {
         setCode(m.code, "user");
         try {
@@ -1243,7 +1439,7 @@ Bun.serve({
       } else if (m.type === "complete" && pos() && typeof m.prefix === "string") {
         ws.send(JSON.stringify({ type: "complete", id: m.id, items: await lean.complete(pos()!, m.prefix) }));
       } else if (m.type === "notes" && typeof m.text === "string") {
-        if (m.text !== pad.notes || !pad.known) saveSoon();
+        if (m.text !== pad.notes || !pad.known) { saveSoon(); persistSoon(); }
         pad.notes = m.text;
         pad.known = true;
       } else if (m.type === "agent" && typeof m.text === "string") {
@@ -1286,9 +1482,48 @@ Bun.serve({
       } else if (m.type === "checkout" && typeof m.id === "string") {
         const err = checkout(m.id);
         if (err) ws.send(JSON.stringify({ type: "history-note", text: err }));
+      } else if (m.type?.startsWith?.("project-")) {
+        const note = (text: string | null): void => { if (text) ws.send(JSON.stringify({ type: "project-note", text })); };
+        if (m.type === "project-new") note(newProject(null));
+        else if (m.type === "project-open" && typeof m.id === "string") note(m.id === project.id ? null : openProject(m.id));
+        else if (m.type === "project-example") {
+          const ex = exampleProject();
+          note("error" in ex ? ex.error : newProject({ ...ex, name: projects.freshName(ex.name) }));
+        } else if (m.type === "project-import") {
+          // The page read the file (a browser), or the app's own dialog picks one.
+          let text: string | null = typeof m.text === "string" ? m.text : null;
+          if (text == null && host) {
+            const path = await host.openFile();
+            if (!path) return;
+            try { text = readFileSync(path, "utf8"); } catch (e: any) { return note(`Could not read ${path}: ${e?.message ?? e}`); }
+          }
+          if (text == null) return;
+          const p = parseProject(text);
+          note("error" in p ? p.error : newProject({ ...p, name: projects.freshName(p.name) }));
+        } else if (m.type === "project-export") exportProject(ws);
+        else if (m.type === "project-rename" && typeof m.name === "string") {
+          const err = projects.rename(project.id, m.name);
+          if (!err) project = { ...project, name: projects.read(project.id).name };
+          note(err);
+          broadcast(projectNow());
+        }
+      } else if (m.type === "agent-probe") {
+        ws.send(JSON.stringify({ type: "agent-probe", probe: await probeAgents(), saved: settingsForPage(), current: agent.info }));
+      } else if (m.type === "agent-test" || m.type === "agent-connect") {
+        const c = choiceOf(m.choice);
+        const r = !c ? { ok: false, text: "That is not an agent catpad knows." } : m.type === "agent-test" ? await testChoice(c) : await connectAgent(c);
+        ws.send(JSON.stringify({ type: m.type, ...r }));
+      } else if (m.type === "open-url" && typeof m.url === "string") {
+        // Only pages catpad itself links to: a page cannot make the app open just anything.
+        if (host && OPENABLE.some((p) => m.url.startsWith(p))) host.openUrl(m.url);
+      } else if (m.type === "update-check") {
+        await updates.check();
+      } else if (m.type === "update-apply") {
+        const err = await updates.apply();
+        if (err) ws.send(JSON.stringify({ type: "update", ...updates.status(), note: err }));
       }
     },
   },
 });
 
-console.log(`catpad: http://127.0.0.1:${PORT}/   (Lean from ${LEAN_DIR}, sandbox: ${SANDBOX ?? "none, NOT sandboxed"}, agent: ${agent.info.backend}${agent.info.backend !== "none" ? ` (${agent.info.label})` : ""}, MCP: http://127.0.0.1:${PORT}/mcp)`);
+console.log(`catpad ${VERSION}: http://127.0.0.1:${PORT}/   (project ${project.name}, data in ${DATA}, Lean from ${LEAN_DIR}, sandbox: ${SANDBOX ?? "none, NOT sandboxed"}, agent: ${agent.info.backend}${agent.info.backend !== "none" ? ` (${agent.info.label})` : ""}, MCP: http://127.0.0.1:${PORT}/mcp)`);

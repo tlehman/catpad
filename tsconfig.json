@@ -1,0 +1,21 @@
+{
+  // Electrobun 2's SDK is not in node_modules: Hutch projects it into
+  // .hutch/devkit (on the first `electrobun dev` or `build`), and the paths
+  // below point the imports there.
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowJs": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["bun"],
+    "paths": {
+      "electrobun": ["./.hutch/devkit/api/sdks/main/index.ts"],
+      "electrobun/main": ["./.hutch/devkit/api/sdks/main/index.ts"]
+    }
+  },
+  "include": ["*.ts", "src", "scripts", "electrobun.config.ts"]
+}

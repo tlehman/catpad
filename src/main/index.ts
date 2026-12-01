@@ -1,0 +1,151 @@
+// catpad's desktop app. It runs the same server `./run.sh` starts (server.ts)
+// in its own process, and opens a window on it. Everything catpad ships with
+// (web/, examples/, agent/, lean/) is copied into the app's resources by
+// electrobun.config.ts, and CATPAD_ROOT points the server there.
+//
+// What the app adds to the server:
+//
+//   - a PATH a Finder- or desktop-launched app does not have: the login
+//     shell's, so lake, tectonic, pdftocairo and claude are found
+//   - DATA/config.env, read like run.sh reads .env (CATPAD_LEAN_DIR, the agent)
+//   - a free port, so a source checkout running on 8792 does not get in the way
+//   - the Updater (update.ts takes it as globalThis.catpadUpdater)
+//   - a file dialog and "show in folder" (globalThis.catpadHost), which a page
+//     in a webview does not do well by itself
+//
+// The server reads its environment when it is first imported, so it is
+// imported (dynamically) only after all of that is set.
+import { ApplicationMenu, BrowserWindow, PATHS, Updater, Utils } from "electrobun/main";
+import { existsSync, readFileSync } from "fs";
+import { homedir } from "os";
+import { join, resolve } from "path";
+
+process.env.CATPAD_ROOT = resolve(PATHS.VIEWS_FOLDER, "..", "catpad");
+process.env.CATPAD_APP = "1";
+
+// ---------- PATH ----------
+
+async function loginShellPath(): Promise<string[]> {
+  const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+  try {
+    const p = Bun.spawn([shell, "-ilc", 'printf "\\n__PATH__%s\\n" "$PATH"'], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+    const timer = setTimeout(() => p.kill(), 4000);
+    const out = await new Response(p.stdout).text();
+    clearTimeout(timer);
+    return out.match(/__PATH__(.*)/)?.[1]?.split(":") ?? [];
+  } catch {
+    return [];
+  }
+}
+
+const home = homedir();
+const usual = [
+  join(home, ".elan/bin"), join(home, ".bun/bin"), join(home, ".local/bin"), join(home, ".cargo/bin"),
+  "/opt/homebrew/bin", "/usr/local/bin", join(home, ".nix-profile/bin"), "/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin",
+  "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+];
+process.env.PATH = [...new Set([...(await loginShellPath()), ...(process.env.PATH ?? "").split(":"), ...usual])].filter((d) => d && existsSync(d)).join(":");
+
+// ---------- DATA/config.env ----------
+
+const { DATA } = await import("../../paths");
+const configFile = join(DATA, "config.env");
+if (existsSync(configFile)) {
+  for (const line of readFileSync(configFile, "utf8").split("\n")) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] == null) process.env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
+  }
+}
+
+// ---------- a port ----------
+
+function freePort(from: number): number {
+  for (let port = from; port < from + 100; port++) {
+    try {
+      Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response() }).stop(true);
+      return port;
+    } catch {}
+  }
+  return 0;
+}
+process.env.PORT ||= String(freePort(8792));
+
+// ---------- what the server borrows from the app ----------
+
+(globalThis as any).catpadUpdater = {
+  async check() {
+    const r = await Updater.checkForUpdate();
+    return { available: r.updateAvailable, version: r.version, error: r.error || undefined };
+  },
+  async download(progress: (percent: number) => void) {
+    Updater.onStatusChange((e) => { if (e.details?.progress != null) progress(e.details.progress); });
+    try { await Updater.downloadUpdate(); } finally { Updater.onStatusChange(null); }
+    const info = Updater.updateInfo();
+    if (!info.updateReady) throw new Error(info.error || "the update did not download");
+  },
+  apply: () => Updater.applyUpdate(),
+};
+
+(globalThis as any).catpadHost = {
+  async openFile(): Promise<string | null> {
+    const [path] = await Utils.openFileDialog({ startingFolder: join(home, "Downloads"), allowedFileTypes: "*", canChooseFiles: true, canChooseDirectory: false, allowsMultipleSelection: false });
+    return path || null;
+  },
+  reveal: (path: string) => Utils.showItemInFolder(path),
+  openUrl: (url: string) => Utils.openExternal(url),
+};
+
+// ---------- the server, and the window ----------
+
+const server = await import("../../server");
+
+// ---------- the menu bar ----------
+//
+// An item with an `action` is a command for the page in the app's window
+// (server.ts `command`, app.js `run`); the page does it the way its own
+// buttons do. An item with a `role` is the system's: Edit's roles are what
+// make copy and paste work in the webview at all. Accelerators are keys with
+// Command. The browser and Linux get the same File and AI menus in the page.
+const menu = (label: string, submenu: any[]) => ({ label, submenu });
+const item = (label: string, action: string, accelerator?: string) => ({ label, action, ...(accelerator && { accelerator }) });
+const line = { type: "separator" } as const;
+ApplicationMenu.setApplicationMenu([
+  menu("catpad", [{ role: "about" }, line, { role: "hide" }, { role: "hideOthers" }, { role: "showAll" }, line, { role: "quit" }]),
+  menu("File", [
+    item("New Project", "project-new", "n"),
+    item("Open Example", "project-example"),
+    item("Import Project…", "project-import", "o"),
+    item("Export Project…", "project-export", "e"),
+    line,
+    item("Projects…", "projects-open", "p"),
+    item("History…", "history-open", "y"),
+    line,
+    { role: "close" },
+  ]),
+  menu("Edit", [{ role: "undo" }, { role: "redo" }, line, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "delete" }, { role: "selectAll" }]),
+  menu("AI", [
+    item("Connect Your Agent…", "agent-connect", "k"),
+    line,
+    item("Formalize the Notes", "quick-formalize"),
+    item("Explore the Notes", "quick-explore"),
+    item("Draw the Lean", "quick-draw"),
+    line,
+    item("Stop the Agent", "agent-stop"),
+    item("New Conversation", "agent-new"),
+  ]),
+  menu("View", [item("Show or Hide the Notes", "notes-toggle", "b"), line, { role: "toggleFullScreen" }]),
+  menu("Window", [{ role: "minimize" }, { role: "zoom" }, line, { role: "bringAllToFront" }]),
+]);
+ApplicationMenu.on("application-menu-clicked", (e: any) => {
+  const action = e?.data?.action;
+  if (typeof action === "string" && action) server.command(action);
+});
+
+// ---------- the window ----------
+
+new BrowserWindow({
+  title: "catpad",
+  // `window=app`: this page gets the menu bar's commands, and does without menus of its own.
+  url: `http://127.0.0.1:${process.env.PORT}/?window=app`,
+  frame: { width: 1480, height: 920, x: 80, y: 60 },
+});

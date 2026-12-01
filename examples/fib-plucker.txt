@@ -1,3 +1,0 @@
-(-1)^c F(a) F(b-c) + (-1)^b F(c) F(a-b) + (-1)^a F(b) F(c-a) = 0
-
-for all integers a, b, c, where F is the Fibonacci sequence.

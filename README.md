@@ -28,6 +28,8 @@ On the diagrams, each part is bound to a Lean term:
 ./run.sh        # http://127.0.0.1:8792/   (PORT changes it)
 ```
 
+Or install the desktop app from the [releases](https://github.com/tlehman/catpad/releases "catpad's releases"), for macOS and Linux. It updates itself. See "The desktop app".
+
 ## Requirements
 
 - bun
@@ -82,15 +84,25 @@ If you already have a built Mathlib project on the same Lean version, set `CATPA
 
 The agent reads the notes, edits the Lean buffer, reads Lean's errors, and fixes them. The prompt that tells it how to keep the four components in sync and how to use the DSL is `agent/prompt.md`. Editing that file is the way to change the agent's behaviour.
 
-`CATPAD_AGENT` picks the backend: `claude`, `openai` or `none`. The default is `openai` if `CATPAD_LLM_URL` is set, otherwise `claude` if the Claude Code CLI is on your `PATH`, otherwise `none`.
+### Connect your agent
 
-- `claude`: Claude Code in headless mode, restricted to catpad's own tools. `CATPAD_AGENT_MODEL` optionally picks the model.
-- `openai`: any OpenAI-compatible local server (Ollama, LM Studio, llama.cpp). Set `CATPAD_LLM_URL` (for example `http://127.0.0.1:11434/v1`), `CATPAD_LLM_MODEL`, and optionally `CATPAD_LLM_KEY`. The model needs tool calling support.
-- `none`: no agent. Notes, Lean and diagrams still work, and you write the Lean yourself.
+**You pick what runs the agent, and catpad does the wiring.** Open AI → Connect Your Agent (the menu bar in the macOS app, the AI menu in the page everywhere else, or "Connect…" above the conversation). catpad looks at the machine first: which of Claude Code and Codex are installed and signed in, and which local model servers answer on their usual ports. Each choice says whether it is ready, and if it is not, the command that makes it so, with a button that copies it.
+
+- Claude Code: Anthropic's agent, run headless with your Claude account. It gets catpad's tools and nothing else: no shell, no file access, none of your own settings, hooks or MCP servers.
+- Codex: OpenAI's agent, run headless (`codex exec`) with your ChatGPT account or OpenAI key. It reaches catpad's tools through the same MCP endpoint, approved in advance, and runs without your own Codex configuration. Codex always has a shell. catpad runs it read-only in an empty directory, so it can read files and cannot change them.
+- Local model: any OpenAI-compatible server. catpad finds Ollama (11434), LM Studio (1234), llama.cpp (8080), vLLM (8000) and Jan (1337) by itself, and lists their models. Any other URL works too. The model needs tool calling support.
+- Functorial Agent: Functorial's hosted agent, an OpenAI-compatible endpoint (`https://agent.functorial.inc/v1`, or `CATPAD_FUNCTORIAL_URL`) that takes your Functorial API key. Your notes and Lean go to Functorial's servers with each message.
+- No agent: notes, Lean and diagrams still work, and you write the Lean yourself.
+
+Test asks the choice whether it would work, without connecting it. Connect switches at once, with no restart, and the conversation carries over: the new agent is told it with your next message. The choice is kept in `agent.json` in the data directory, readable by you alone, with any key you gave. The page is only ever told whether a key is saved.
+
+Without a choice in the dialog, the environment decides. `CATPAD_AGENT` picks `claude`, `codex`, `openai`, `functorial` or `none`. Without it, catpad uses `openai` if `CATPAD_LLM_URL` is set, otherwise Claude Code if it is on your `PATH`, otherwise Codex if that is, otherwise none. `CATPAD_AGENT_MODEL` picks Claude Code's or Codex's model. `CATPAD_LLM_URL`, `CATPAD_LLM_MODEL` and `CATPAD_LLM_KEY` set up a local server, and `CATPAD_FUNCTORIAL_URL` and `CATPAD_FUNCTORIAL_KEY` the Functorial Agent.
+
+Going back in the history gives the agent the context it had then. Claude Code resumes its session at that message. Codex can only resume a thread at its end, so after going back it starts a new thread and is told the conversation up to there, as a local model is.
 
 ### Example: Ollama
 
-This is an example. Pick any model that supports tool calling.
+This is an example. Pick any model that supports tool calling. Once Ollama is running, the dialog finds it, so the variables below are only for setting it up without the dialog.
 
 ```sh
 ollama pull qwen3:14b
@@ -101,6 +113,10 @@ export CATPAD_LLM_KEY=ollama    # optional, some servers want any non-empty valu
 ```
 
 You can put the three variables in `.env` instead. See `.env.example`.
+
+### Links into the code
+
+When the agent names a place in the buffer ("line 12", "lines 18-23", "at 12:4"), in its text, in a tool call's summary or in your own message, that place is a link. Point at it and those lines light up in the editor. Click it and the caret goes there and the lines flash. The line numbers are the gutter's, as the agent sees them in `read_pad`.
 
 ### Bring your own agent
 
@@ -115,14 +131,17 @@ claude mcp add --transport http catpad http://127.0.0.1:8792/mcp
 All optional. `.env.example` lists them with their defaults, and `run.sh` loads `.env` if it exists.
 
 - `PORT`: the port, default 8792
-- `CATPAD_LEAN_DIR`: the Lake project with Mathlib, default `./lean`
+- `CATPAD_LEAN_DIR`: the Lake project with Mathlib, default `./lean` (the app: `lean/` in its data directory)
+- `CATPAD_DATA`: where the projects are kept (see "Projects")
+- `CATPAD_AUTO_SETUP`: `1` makes catpad run `lake update` itself when the Lean project has no Mathlib. The app does this by default
+- `CATPAD_UPDATE_CHECK`: `0` stops catpad asking GitHub for a newer release
 - `CATPAD_SANDBOX`: `0` turns the Lean sandbox off
-- `CATPAD_AGENT`, `CATPAD_AGENT_MODEL`, `CATPAD_LLM_URL`, `CATPAD_LLM_MODEL`, `CATPAD_LLM_KEY`: the agent, as above
+- `CATPAD_AGENT`, `CATPAD_AGENT_MODEL`, `CATPAD_LLM_URL`, `CATPAD_LLM_MODEL`, `CATPAD_LLM_KEY`, `CATPAD_FUNCTORIAL_URL`, `CATPAD_FUNCTORIAL_KEY`: the agent, as above. A choice made in Connect Your Agent wins over these
 - `CATPAD_DEBUG`: `1` logs what the language server reports
 - `LEAN_TIMEOUT_MS`: how long one Lean check may take, default 60000
 - `CATPAD_DRY_RUN`: `1` makes `run.sh` run its checks, print what it would start, and exit
 
-Nothing is built or cached in this directory. The compiled prelude and the rendered diagrams go to `~/.cache/catpad`.
+Nothing is built or cached in this directory. The compiled prelude and the rendered diagrams go to `~/.cache/catpad`, and the projects to the data directory.
 
 ## Drawing
 
@@ -199,6 +218,8 @@ diagram "A sketch"
 - `draw.ts` is the way back from a picture to the buffer: it carries out a drawing operation on what Lean reported and prints it as lines of the DSL.
 - `agent.ts` runs the agent loop and the MCP endpoint on top of the same Lean session.
 - `history.ts` keeps the commits in SQLite, through Bun's built-in `bun:sqlite`.
+- `projects.ts` keeps the projects and reads and writes `.catpad` files. `paths.ts` says where catpad's own files are and where the user's go.
+- `update.ts` finds a newer release and installs it, and `src/main/index.ts` is the desktop app.
 - `web/` is the page: plain JavaScript, no build. `web/machine.js` is read by the server too.
 
 ### Both directions
@@ -240,13 +261,29 @@ Two of these gate drawing. A diagram can be drawn in only when the editor and Le
 - The MCP endpoint refuses browser-originated requests.
 - Lean is sandboxed, because `#eval` in the buffer can run IO. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
 
-## Your data
+## Projects
 
-The notes and the buffer live in the browser's local storage. "Reset to example" loads `examples/fib-plucker.lean` and `examples/fib-plucker.txt`.
+**A project is one pad**: a name, the notes, the Lean buffer, and the history of how they got there. The project's name is the button next to the version in the header. It opens the list of projects and these:
+
+- New project: an empty pad, opened at once. The project you leave is committed and saved first, so switching loses nothing.
+- Open example: a copy of `examples/fib-plucker.catpad`, the Fibonacci identity that is a Plücker relation. The first time catpad starts, this is the project it opens.
+- Import: a `.catpad` file, opened as a new project.
+- Export: the project as a `.catpad` file, into your downloads.
+- Name: rename the project.
+
+A `.catpad` file is JSON, small enough to read:
+
+```json
+{ "format": "catpad-project", "version": 1, "name": "…", "notes": "…", "code": "…" }
+```
+
+It is the project's content. The history stays behind: it is the project's working memory, and it does not travel.
+
+The server keeps the projects, not the browser. They live in the data directory: `~/Library/Application Support/catpad` on macOS, `$XDG_DATA_HOME/catpad` (usually `~/.local/share/catpad`) on Linux, or `CATPAD_DATA`. Each project is a folder in `projects/` with its file, `project.catpad`, written a moment after every change, and its history, `history.db`. `state.json` says which project was open last. A `catpad.db` from before there were projects becomes a project named `catpad`, once.
 
 ## History
 
-The pad keeps a history in a local SQLite database, `catpad.db` next to `server.ts` (`CATPAD_DB` to put it elsewhere). It works like git, for one document. A commit is a snapshot of the notes, the Lean buffer, the agent's conversation and the diagrams, taken together, so the four always agree with each other.
+Each project keeps a history in its own SQLite database. It works like git, for one document. A commit is a snapshot of the notes, the Lean buffer, the agent's conversation and the diagrams, taken together, so the four always agree with each other.
 
 - The pad commits itself when the agent finishes a turn, when you draw in a diagram, and when you have typed and then stopped for 20 seconds. Your edits are committed apart from the agent's: once before its turn starts, and once when it ends.
 - A stroke in a diagram is a commit of its own, made as soon as Lean and TeX have drawn it, with a message that says what was drawn: `Draw in “The sign”: add arrow A → B`. Strokes faster than Lean share a commit. In the tree these commits are dashed circles.
@@ -256,6 +293,43 @@ The pad keeps a history in a local SQLite database, `catpad.db` next to `server.
 - The agent goes back too. Each commit keeps the agent's own state at that moment, and going to a commit gives the agent exactly the context it had then: what was said later is not in it. With Claude Code that is the session, resumed at the commit's last message in a copy of its own (`--resume-session-at`, `--fork-session`). With an OpenAI-compatible server it is the message list. If the state cannot be used (Claude Code deletes old sessions), the agent starts afresh and is given the restored conversation as text.
 
 Parts are stored once, by the hash of their content (`history.ts` has the schema), so commits that share their notes or a diagram's SVG share the row.
+
+## The desktop app
+
+catpad is also an [Electrobun](https://electrobun.dev "Electrobun: desktop apps in TypeScript with Bun") app. The app runs the same server `run.sh` starts and opens a window on it, so it is the same page, with the same projects. `src/main/index.ts` is the whole of the app's own code. What it adds:
+
+- the login shell's `PATH`, which an app started from the Dock or a desktop menu does not get, so `lake`, `tectonic`, `pdftocairo` and `claude` are found
+- `config.env` in the data directory, read the way `run.sh` reads `.env`
+- a free port, so a checkout running on 8792 is not in the way
+- setting up Lean on the first start: it copies the Lake project's files to `lean/` in the data directory and runs `lake update`, which downloads Mathlib's cache (several GB, once). Set `CATPAD_LEAN_DIR` in `config.env` to reuse a Mathlib you already have
+- a file dialog for Import, and Export that shows the file in Finder or the file manager
+- a menu bar on macOS: File (New Project ⌘N, Open Example, Import ⌘O, Export ⌘E, Projects ⌘P, History ⌘Y), Edit, AI (Connect Your Agent ⌘K, Formalize, Explore, Draw, Stop, New Conversation), View (show or hide the notes ⌘B) and Window. Its commands go to the app's own window, which does what its buttons do. In a browser, and in the app on Linux, the page has the same File and AI menus in its header
+
+The app does not bring Lean, tectonic or poppler with it. Install those as in "Install".
+
+```sh
+bun install
+bun run app      # build and run it from this checkout
+bun run build    # package it for this machine: the app and its installer in artifacts/
+```
+
+Electrobun's toolchain comes through [Hutch](https://docs.electrobun.dev/electrobun/guides/hutch/ "Hutch, Electrobun's build tool"), which the `electrobun` package fetches the first time it runs. It builds for the machine it runs on: macOS on a Mac, Linux on Linux.
+
+## Releases and updates
+
+Versions are [semver](https://semver.org "Semantic Versioning"), and the version is the one in `package.json`. `CHANGELOG.md` is the build log: every release, the day it was cut, the commit it was cut from, and the commits that went into it.
+
+```sh
+bun run release patch     # 0.1.0 → 0.1.1   (minor, major, or an exact version such as 0.3.0-rc.1)
+git push origin main v0.1.1
+```
+
+`scripts/release.ts` checks that the tree is clean and on main, writes the version and the changelog entry, commits, and tags. `--dry-run` shows the entry and changes nothing. Pushing the tag starts `.github/workflows/release.yml`, which builds the app on macOS (Apple silicon) and Linux (x86-64, built on Ubuntu 22.04 so it runs on any distribution with glibc 2.35 or newer, GTK 3 and WebKitGTK 4.1), and publishes a GitHub release with the installers, the update bundles, each platform's full build log and `SHA256SUMS`. A version with a pre-release suffix is published as a pre-release.
+
+catpad looks for a newer release when it starts and every six hours, and the version in the header checks when you click it. When there is one, an "Update to vX.Y.Z" button appears. Pressing it commits and saves the pad first, and then:
+
+- The app downloads the new bundle from the release, replaces itself, and starts again. The apps look at the newest release's files (`releases/latest/download/`), so they never update to a pre-release.
+- A checkout started by `run.sh` runs `git pull --ff-only` and starts the server again (it exits with 75, and `run.sh` starts it). It only does this on a clean main. Otherwise it says why, and you pull yourself.
 
 ## License
 

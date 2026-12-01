@@ -77,6 +77,8 @@ export class History {
     }
   }
 
+  close() { this.db.close(); }
+
   private ref(name: string): string | null {
     return (this.db.query("SELECT commit_id FROM refs WHERE name = ?").get(name) as { commit_id: string } | null)?.commit_id ?? null;
   }

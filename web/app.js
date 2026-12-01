@@ -308,6 +308,17 @@ const editor = (() => {
       flashes.append(...out);
       setTimeout(() => out.forEach((d) => d.remove()), 1700);
     },
+    // Lines from..to stay lit until peek(null): while the pointer is on a link to them.
+    peek(from, to = from) {
+      flashes.querySelectorAll(".peek").forEach((d) => d.remove());
+      if (from == null) return;
+      for (let l = Math.max(0, from); l <= Math.min(to, starts.length - 1); l++) {
+        const d = el("div", "peek");
+        d.style.top = PAD + l * LH + "px";
+        flashes.append(d);
+      }
+    },
+    lines: () => starts.length,
     // Replaces the whole text with `code` as one edit the browser can undo.
     // Only the span that differs is replaced, so the caret, the scroll position
     // and the undo step all stay as small as the change. Focus goes back to
@@ -380,8 +391,10 @@ const editor = (() => {
 
 // ---------- state ----------
 
-const EXAMPLE = "/examples/fib-plucker.lean", EXAMPLE_NOTES = "/examples/fib-plucker.txt";
-const STORE = "catpad.code", NOTES = "catpad.notes", OLD_STORE = "diagram-explorer.code";
+// The pad is the server's: it is the open project's, and the server saves it.
+// The page shows it once the server has said what it is (`hello`), and only
+// then sends edits back.
+let loaded = false;
 
 const state = {
   seq: 0,
@@ -402,6 +415,7 @@ const link = machine("link", "offline", {
   ready: { DOWN: "starting", CLOSE: "offline" },
 }, () => { paintStatus(); paintTools(); });
 let leanError = null; // why Lean did not start, while the link is `starting`
+let leanNote = null; // what Lean is doing meanwhile, when it is more than starting (setting up Mathlib)
 
 // The editor and Lean.
 //   clean     what is on screen (messages, diagrams, states) is about the text in the editor
@@ -718,7 +732,7 @@ function draw(d, op) {
   const why = whyNotDraw();
   if (why) { drawNote(why); return false; }
   drawNote("");
-  send({ type: "draw", code: editor.value, d, op });
+  send({ type: "draw", code: editor.value, d, op, project: proj.id() });
   return true;
 }
 
@@ -1054,7 +1068,7 @@ function status(text, cls = "") {
 // The pill in the header: where the link and the sync are, in words.
 function paintStatus() {
   if (link.is("offline")) return status("server is gone, retrying", "bad");
-  if (link.is("starting")) return leanError ? status("Lean did not start: " + leanError.split("\n")[0], "bad") : status("Lean is starting", "busy");
+  if (link.is("starting")) return leanError ? status("Lean did not start: " + leanError.split("\n")[0], "bad") : status(leanNote ?? "Lean is starting", "busy");
   if (sync.is("stopped")) return status("Lean stopped", "bad");
   if (sync.is("checking")) return status(progress == null ? "checking" : `checking · line ${progress + 1}`, "busy");
   if (sync.is("dirty")) return; // for the moment of a typing pause: what it says is still the last thing known
@@ -1072,22 +1086,37 @@ function paintStatus() {
 // paragraphs, lists, headings, inline code, bold. Light on purpose. Whatever
 // it does not know shows as the text it is. An unclosed fence, as in a reply
 // still streaming in, is code to the end.
+// Where the agent names a place in the buffer, a link to it: "line 12",
+// "lines 12-20" (or "12–20", "12 to 20"), "line 12:4", and "at 12:4" as the
+// tools' summaries put it. Lines are 1-based there, as in the gutter. Takes
+// and returns HTML that is already escaped and has no tags in it.
+const LINE_REF = /\b(lines?)\s+(\d+)(?::(\d+))?(?:\s*(?:-|–|—|to|through)\s*(\d+))?|\bat (\d+):(\d+)\b/gi;
+function lineLinks(html) {
+  return html.replace(LINE_REF, (all, word, a, ch, b, at, atCh) => {
+    const from = Number(a ?? at), to = Math.max(from, Number(b ?? from));
+    if (!from) return all;
+    return `<a class="lref" href="#" data-from="${from}" data-to="${to}" data-ch="${Number(ch ?? atCh ?? 0)}" title="Show ${to > from ? `lines ${from}–${to}` : `line ${from}`} in the code">${all}</a>`;
+  });
+}
+
 // Code spans are set aside first, so bold can wrap one (**`name`**) and a `**` inside one stays as it is.
-const inline = (s) => {
+// With `links`, the places in the buffer it names become links (lineLinks), outside code spans.
+const inline = (s, links = false) => {
   const code = [];
-  return esc(s.replace(/`([^`\n]+)`/g, (_, c) => `\u0001${code.push(c) - 1}\u0001`))
-    .replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>")
+  const html = esc(s.replace(/`([^`\n]+)`/g, (_, c) => `\u0001${code.push(c) - 1}\u0001`)).replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  return (links ? html.split(/(<\/?strong>)/).map((part) => (part.startsWith("<") ? part : lineLinks(part))).join("") : html)
     .replace(/\u0001(\d+)\u0001/g, (_, n) => `<code>${esc(code[n])}</code>`);
 };
 
-function block(p) {
+function block(p, links = false) {
+  const inl = (s) => inline(s, links);
   let out = "", para = [], list = null;
-  const endPara = () => { if (para.length) out += `<p>${para.map(inline).join("\n")}</p>`; para = []; };
-  const endList = () => { if (list) out += `<${list.tag}>${list.items.map((it) => `<li>${it.map(inline).join("\n")}</li>`).join("")}</${list.tag}>`; list = null; };
+  const endPara = () => { if (para.length) out += `<p>${para.map(inl).join("\n")}</p>`; para = []; };
+  const endList = () => { if (list) out += `<${list.tag}>${list.items.map((it) => `<li>${it.map(inl).join("\n")}</li>`).join("")}</${list.tag}>`; list = null; };
   for (const line of p.split("\n")) {
     const h = line.match(/^#{1,6}\s+(.*)$/);
     const li = line.match(/^\s*(?:([-*•])|\d+[.)])\s+(.*)$/);
-    if (h) { endPara(); endList(); out += `<h4>${inline(h[1])}</h4>`; }
+    if (h) { endPara(); endList(); out += `<h4>${inl(h[1])}</h4>`; }
     else if (li) {
       endPara();
       const tag = li[1] ? "ul" : "ol";
@@ -1101,7 +1130,7 @@ function block(p) {
   return out;
 }
 
-function markdown(src) {
+function markdown(src, { links = false } = {}) {
   return src
     .split("```")
     .map((part, i) => {
@@ -1110,7 +1139,7 @@ function markdown(src) {
         .split(/\n\*\*\*\n|\n\s*\n/)
         .map((p) => p.replace(/^\*\*\*\n?/, "").trim())
         .filter(Boolean)
-        .map(block)
+        .map((p) => block(p, links))
         .join("");
     })
     .join("");
@@ -1261,16 +1290,17 @@ const store = {
 const notes = (() => {
   const ta = $("#notes");
   let timer;
-  const push = () => send({ type: "notes", text: ta.value });
+  const push = () => loaded && send({ type: "notes", text: ta.value, project: proj.id() });
   ta.addEventListener("input", () => {
-    store.set(NOTES, ta.value);
     clearTimeout(timer);
     timer = setTimeout(push, 400);
   });
   return {
     ta,
     push() { clearTimeout(timer); push(); },
-    set(v) { ta.value = v; store.set(NOTES, v); this.push(); },
+    set(v) { ta.value = v; this.push(); },
+    // What the server has already: shown, not sent back.
+    show(v) { clearTimeout(timer); ta.value = v; },
   };
 })();
 
@@ -1321,14 +1351,14 @@ const agent = (() => {
       painting = false;
       if (!cur) return;
       const stick = nearBottom();
-      cur.node.innerHTML = markdown(cur.raw);
+      cur.node.innerHTML = markdown(cur.raw, { links: true });
       if (stick) log.scrollTop = log.scrollHeight;
     });
   };
   // The streamed text is complete: what comes next starts a new block.
   const settle = () => {
     if (!cur) return;
-    cur.node.innerHTML = markdown(cur.raw);
+    cur.node.innerHTML = markdown(cur.raw, { links: true });
     cur.node.classList.remove("live");
     cur = null;
   };
@@ -1337,7 +1367,8 @@ const agent = (() => {
     switch (ev.kind) {
       case "user": {
         settle();
-        const d = el("div", "turn user", ev.text);
+        const d = el("div", "turn user");
+        d.innerHTML = lineLinks(esc(ev.text));
         if (ev.selection?.text) d.append(el("span", "sel", `${ev.selection.from === "lean" ? "Lean" : "notes"}: ${ev.selection.text}`));
         add(d);
         break;
@@ -1355,7 +1386,9 @@ const agent = (() => {
       case "tool": {
         settle();
         const row = el("div", "tool pending");
-        row.append(el("span", "dot"), el("span", "name", ev.name), el("span", "sum", ev.summary ?? ""), el("span", "res"));
+        const sum = el("span", "sum");
+        sum.innerHTML = lineLinks(esc(ev.summary ?? ""));
+        row.append(el("span", "dot"), el("span", "name", ev.name), sum, el("span", "res"));
         row.title = `${ev.name} ${ev.summary ?? ""}`.trim();
         tools.set(ev.id, row);
         add(row);
@@ -1365,7 +1398,7 @@ const agent = (() => {
         const row = tools.get(ev.id);
         if (!row) break;
         row.className = "tool " + (ev.ok ? "ok" : "failed");
-        $(".res", row).textContent = ev.summary ?? "";
+        $(".res", row).innerHTML = lineLinks(esc(ev.summary ?? ""));
         if (ev.summary) row.title += "\n→ " + ev.summary;
         break;
       }
@@ -1412,7 +1445,14 @@ const agent = (() => {
     $("#composer").hidden = none;
     $("#nobackend").hidden = !none;
     log.classList.toggle("none", none);
-    if (none) $("#nobackend").textContent = info.hint || "No agent backend is configured on the server.";
+    if (none) {
+      const b = el("button", "primary", "Connect your agent…");
+      b.type = "button";
+      b.onclick = () => connectAgent.open();
+      $("#nobackend").replaceChildren(el("p", null, info.hint || "No agent is connected."), b);
+    }
+    $("#connect-btn").hidden = !connected;
+    $("#connect-btn").textContent = none ? "Connect…" : "Change…";
     $("#backend").textContent = !connected ? "disconnected" : !info ? "connecting" : none ? "no agent" : info.label + (info.model ? ` · ${info.model}` : "");
     $("#backend").title = $("#backend").textContent;
     stopB.hidden = !busy;
@@ -1454,6 +1494,38 @@ const agent = (() => {
   $(".x", chip).onclick = drop;
   prompt.addEventListener("focus", showChip);
 
+  // ---- the places in the buffer the conversation names (lineLinks) ----
+
+  // A link's lines, 0-based and inside the buffer as it is now. The agent may
+  // have spoken about a longer buffer than the one there is.
+  const refOf = (a) => {
+    const n = editor.lines();
+    const from = Math.min(Math.max(1, Number(a.dataset.from)), n) - 1;
+    return { from, to: Math.min(Math.max(from + 1, Number(a.dataset.to)), n) - 1, ch: Number(a.dataset.ch) || 0 };
+  };
+  const linkAt = (node) => node?.closest?.("a.lref") ?? null;
+  // Hovering lights the lines up and brings them into view; a click puts the caret there and flashes them.
+  log.addEventListener("mouseover", (e) => {
+    const a = linkAt(e.target);
+    if (!a || a === linkAt(e.relatedTarget)) return;
+    const r = refOf(a);
+    editor.peek(r.from, r.to);
+    editor.reveal(r.from);
+  });
+  log.addEventListener("mouseout", (e) => {
+    const a = linkAt(e.target);
+    if (a && a !== linkAt(e.relatedTarget)) editor.peek(null);
+  });
+  log.addEventListener("click", (e) => {
+    const a = linkAt(e.target);
+    if (!a) return;
+    e.preventDefault();
+    const r = refOf(a);
+    editor.peek(null);
+    editor.goto(r.from, r.ch);
+    editor.flash(r.from, r.to);
+  });
+
   // ---- sending ----
 
   // Not shown until the server echoes it as a `user` event, so a reload and this page tell the same story.
@@ -1475,6 +1547,8 @@ const agent = (() => {
   sendB.onclick = submit;
   stopB.onclick = () => send({ type: "agent-stop" });
   $("#new-chat").onclick = () => send({ type: "agent-reset" });
+  $("#connect-btn").onclick = () => connectAgent.open();
+  $("#backend").onclick = () => connectAgent.open();
   for (const b of document.querySelectorAll("[data-quick]")) {
     b.dataset.title = b.title;
     b.onclick = () => ask(QUICK[b.dataset.quick]);
@@ -1503,6 +1577,15 @@ const agent = (() => {
       log.scrollTop = log.scrollHeight;
     },
     busy: () => busy,
+    // Another backend was connected (from this page or another): the conversation stays, the label and buttons change.
+    setInfo(i) {
+      info = i;
+      refresh();
+      renderMessages();
+      if (state.diagrams.length) renderDiagrams();
+      inspect();
+    },
+    info: () => info,
     connected(c) {
       connected = c;
       if (!c) { info = null; busy = pending = false; $("#agent-pill").hidden = true; }
@@ -1532,8 +1615,47 @@ function applyBuffer(code, { flash = true } = {}) {
 // then changing something starts a new branch, and every branch stays here to
 // come back to.
 
+const ago = (t) => {
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+};
+
+// A line at the bottom of the window, for a few seconds.
+const toast = (() => {
+  const box = el("div", "toast");
+  box.setAttribute("role", "status");
+  box.hidden = true;
+  document.body.append(box);
+  let timer;
+  return (text, ms = 5000) => {
+    box.textContent = text;
+    box.hidden = !text;
+    clearTimeout(timer);
+    if (text) timer = setTimeout(() => { box.hidden = true; }, ms);
+  };
+})();
+
+// The header's panels (projects, history): one open at a time, closed by a click elsewhere or Escape.
+function panel(btn, box, onOpen) {
+  const show = (open) => {
+    box.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      for (const other of document.querySelectorAll("aside.panel")) if (other !== box && !other.hidden) other.hidden = true;
+      onOpen?.();
+    }
+  };
+  btn.addEventListener("click", () => show(box.hidden));
+  document.addEventListener("pointerdown", (e) => { if (!box.hidden && !box.contains(e.target) && !btn.contains(e.target)) show(false); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !box.hidden) show(false); });
+  return show;
+}
+
 const hist = (() => {
-  const btn = $("#history-btn"), panel = $("#history"), bar = $("#branches"), list = $("#commits"), form = $("#commit-form"), msg = $("#commit-msg"), noteEl = $("#history-note");
+  const btn = $("#history-btn"), box = $("#history"), bar = $("#branches"), list = $("#commits"), form = $("#commit-form"), msg = $("#commit-msg"), noteEl = $("#history-note");
   let head = null, branch = null, branches = [], commits = [], noteTimer;
   // The picture: one row per commit, one lane per branch, in CSS pixels.
   const ROW = 44, LANE = 16, X0 = 16, R = 4.5;
@@ -1541,13 +1663,6 @@ const hist = (() => {
   const NS = "http://www.w3.org/2000/svg";
   const svg = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
 
-  const ago = (t) => {
-    const s = Math.max(0, (Date.now() - t) / 1000);
-    if (s < 45) return "just now";
-    if (s < 3600) return `${Math.round(s / 60)} min ago`;
-    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-    return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  };
   // What is typed but not sent yet goes first, so the server commits what is on screen.
   const flush = () => { notes.push(); check(); };
   const checkout = (id) => {
@@ -1647,15 +1762,10 @@ const hist = (() => {
     clearTimeout(noteTimer);
     noteTimer = setTimeout(() => { noteEl.hidden = true; }, 4000);
   }
-  function show(open) {
-    panel.hidden = !open;
-    btn.setAttribute("aria-expanded", String(open));
-    if (!open) return;
+  const show = panel(btn, box, () => {
     render(); // the times have moved on
     $(".commit.head", list)?.scrollIntoView({ block: "nearest" });
-  }
-
-  btn.onclick = () => show(panel.hidden);
+  });
   form.onsubmit = (e) => {
     e.preventDefault();
     flush();
@@ -1663,16 +1773,15 @@ const hist = (() => {
     send({ type: "commit", message: msg.value });
     msg.value = "";
   };
-  document.addEventListener("pointerdown", (e) => { if (!panel.hidden && !panel.contains(e.target) && e.target !== btn) show(false); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) show(false); });
 
   return {
     set(m) {
       head = m.head; branch = m.branch ?? null; branches = m.branches ?? []; commits = m.commits ?? [];
       btn.textContent = branch ? `History · ${branch}` : head ? `History · ${head.slice(0, 7)}` : "History";
-      if (!panel.hidden) render();
+      if (!box.hidden) render();
     },
     say,
+    show,
   };
 })();
 
@@ -1694,6 +1803,507 @@ function restore(m) {
   decorateEditor();
   inspect();
 }
+
+// ---------- projects ----------
+//
+// The pad is one project's at a time (projects.ts on the server). The server
+// says which, and switching is the server's: it commits and saves the project
+// that is open, then sends the other one whole, the way a restore does.
+
+// The pad as the server has it, when the page connects.
+function showPad(n, code) {
+  notes.show(n);
+  loaded = true;
+  if (editor.value !== code) {
+    state.sel = state.hov = null;
+    editor.set(code);
+  }
+  check();
+}
+
+// Another project is open: everything on screen is replaced, and the editor
+// starts a new undo history, since undoing into another project's text would
+// be a strange way to lose it.
+function openedProject(m) {
+  notes.show(m.notes);
+  agent.restore(m.log);
+  state.messages = m.check?.messages ?? [];
+  state.diagrams = (m.check?.diagrams ?? []).map((dg) => ({ ...dg, svgKey: dg.svg ? dg.key : undefined }));
+  state.checked = m.check ? m.code : null;
+  state.sel = state.hov = null;
+  state.showTikz.clear();
+  focusNext = null;
+  editor.set(m.code);
+  editor.box.scrollTop = 0;
+  state.cur = hitsAt(editor.cursor());
+  renderMessages();
+  renderDiagrams();
+  decorateEditor();
+  inspect();
+  check();
+}
+
+const proj = (() => {
+  const btn = $("#project-btn"), box = $("#projects"), list = $("#project-list"), name = $("#project-name"), picker = $("#project-file");
+  let current = null, all = [], inApp = false;
+  const say = (text) => text && toast(text);
+  // What is typed but not sent yet goes first, so the project that is left is saved as it is on screen.
+  const ask = (m) => {
+    if (agent.busy()) return say("The agent is working. Stop it first, or wait.");
+    if (ws?.readyState !== 1) return say("Not connected to the server.");
+    notes.push();
+    check();
+    send(m);
+    show(false);
+  };
+
+  function render() {
+    btn.textContent = current ? current.name : "Project";
+    btn.title = current ? `The project open now: ${current.name}. Click for the others, and to start a new one.` : "Projects";
+    if (current && document.activeElement !== name) name.value = current.name;
+    list.replaceChildren(...all.map((p) => {
+      const b = el("button", "project" + (p.id === current?.id ? " on" : ""));
+      b.type = "button";
+      b.append(el("span", "what", p.name), el("span", "meta", p.id === current?.id ? "open now" : ago(p.updated)));
+      b.title = p.id === current?.id ? "This project is open." : `Open ${p.name}. The project open now is saved first.`;
+      b.onclick = () => p.id !== current?.id && ask({ type: "project-open", id: p.id });
+      return b;
+    }));
+  }
+  const show = panel(btn, box, render);
+
+  $("#project-new").onclick = () => ask({ type: "project-new" });
+  $("#project-example").onclick = () => ask({ type: "project-example" });
+  $("#project-export").onclick = () => ask({ type: "project-export" });
+  // The app picks the file with its own dialog. A browser reads it here.
+  $("#project-import").onclick = () => (inApp ? ask({ type: "project-import" }) : picker.click());
+  picker.onchange = async () => {
+    const f = picker.files?.[0];
+    picker.value = "";
+    if (f) ask({ type: "project-import", text: await f.text() });
+  };
+  const rename = () => {
+    const v = name.value.trim();
+    if (!current || !v || v === current.name) return void (name.value = current?.name ?? "");
+    send({ type: "project-rename", name: v });
+  };
+  name.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); name.blur(); }
+    if (e.key === "Escape") { e.stopPropagation(); name.value = current?.name ?? ""; name.blur(); }
+  });
+  name.addEventListener("change", rename);
+
+  return {
+    id: () => current?.id ?? null,
+    show,
+    // The File menu's commands, which are the panel's buttons.
+    run(type) {
+      if (type === "project-import" && !inApp) return picker.click();
+      ask({ type });
+    },
+    hello(m) { inApp = !!m.app; },
+    set(m) {
+      current = m.current;
+      all = m.projects ?? [];
+      $("#project-example").hidden = !m.example;
+      document.title = current ? `${current.name} · catpad` : "catpad";
+      render();
+    },
+    say,
+    // A browser saves the exported project as a download.
+    download(file, text) {
+      const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+      const a = el("a");
+      a.href = url;
+      a.download = file;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+  };
+})();
+
+// ---------- updates ----------
+//
+// The server checks for a new release (update.ts). The version in the header
+// checks again when clicked, and a button appears when there is something to
+// update to.
+
+const upd = (() => {
+  const btn = $("#update-btn"), ver = $("#version");
+  let s = null, asked = false;
+  ver.onclick = () => { asked = true; send({ type: "update-check" }); };
+  btn.onclick = () => {
+    if (!s) return;
+    if (s.detail && s.state === "available" && s.mode === "source") return toast(s.detail, 9000);
+    notes.push();
+    check();
+    send({ type: "update-apply" });
+  };
+  return {
+    set(m) {
+      s = m;
+      ver.textContent = `v${m.version}`;
+      ver.title = m.mode === "off" ? `catpad ${m.version}. Update checks are off.` : m.state === "failed" ? m.error : m.state === "current" ? `catpad ${m.version} is the latest release. Click to check again.` : "Click to check for a newer catpad.";
+      ver.disabled = m.mode === "off";
+      const label = {
+        available: `Update to v${m.latest}`,
+        downloading: m.progress != null ? `Downloading v${m.latest}: ${Math.round(m.progress)}%` : `Downloading v${m.latest}`,
+        ready: "Restarting into the update",
+        applying: m.mode === "app" ? "Restarting into the update" : "Updating",
+      }[m.state];
+      btn.hidden = !label;
+      btn.disabled = m.state !== "available";
+      if (label) btn.textContent = label;
+      btn.title = m.state === "available" ? (m.detail ?? `catpad ${m.latest} is out. Click to install it: the pad is saved, and catpad starts again.`) + (m.url ? `\n${m.url}` : "") : "";
+      if (m.note) toast(m.note, 9000);
+      else if (m.mode === "source" && m.state === "applying" && m.detail) toast(m.detail, 9000);
+      if (asked && (m.state === "current" || m.state === "failed")) {
+        asked = false;
+        toast(m.state === "current" ? `catpad ${m.version} is the latest release.` : m.error);
+      }
+    },
+  };
+})();
+
+// ---------- connect your agent ----------
+//
+// What runs the agent, chosen here: Claude Code, Codex, a local model server,
+// the Functorial Agent, or none. The server says what this machine has
+// (`agent-probe`: installed, signed in, which local servers answer), tests a
+// choice (`agent-test`) and connects it (`agent-connect`), and from then on
+// the choice is kept. A key typed here goes to the server once and stays
+// there: the page is only told whether one is saved.
+
+// Where the Functorial Agent's sign-up page is, until the agent is open.
+const FUNCTORIAL_SIGNUP = "https://agent.functorial.inc/";
+
+// Opens a page outside catpad. In the app's own window a link would replace
+// catpad itself, so the server has the system's browser open it (server.ts,
+// `open-url`). In a browser it is a new tab.
+function openExternal(url) {
+  if (new URLSearchParams(location.search).get("window") === "app") send({ type: "open-url", url });
+  else window.open(url, "_blank", "noopener");
+}
+
+const connectAgent = (() => {
+  const dlg = $("#connect"), list = $("#connect-options"), detail = $("#connect-detail"), statusEl = $("#connect-status");
+  const testB = $("#connect-test"), goB = $("#connect-go");
+  const CHOICES = [
+    { id: "claude", name: "Claude Code", blurb: "Anthropic's coding agent, run on this machine with your Claude account." },
+    { id: "codex", name: "Codex", blurb: "OpenAI's coding agent, run on this machine with your ChatGPT account or OpenAI key." },
+    { id: "openai", name: "Local model", blurb: "Any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM. The model has to support tool calls." },
+    { id: "functorial", name: "Functorial Agent", blurb: "Hosted by Functorial, for Lean and Mathlib. Coming soon." },
+    { id: "none", name: "No agent", blurb: "You write the Lean. The notes, the checking and the diagrams all still work." },
+  ];
+  let probe = null, saved = null, current = null, pick = null, busy = false;
+  // What the user has typed or chosen for each backend, while the dialog is open.
+  const form = { claude: {}, codex: {}, openai: {}, functorial: {}, none: {} };
+
+  const status = (text, cls = "") => { statusEl.textContent = text; statusEl.className = cls; };
+  const sending = (b) => { busy = b; testB.disabled = goB.disabled = b; };
+
+  // The most likely choice when nothing is connected yet: whatever is ready.
+  const best = () => {
+    if (probe?.claude.installed && probe.claude.signedIn !== false) return "claude";
+    if (probe?.codex.installed && probe.codex.signedIn !== false) return "codex";
+    if (probe?.local.length) return "openai";
+    if (saved?.functorial?.hasKey) return "functorial";
+    return "claude";
+  };
+
+  // A short line on each option: is it ready, and if not, what is missing.
+  function badge(id) {
+    if (id === "none") return null;
+    if (!probe) return { cls: "dim", text: "looking…" };
+    if (id === "claude" || id === "codex") {
+      const p = probe[id];
+      if (!p.installed) return { cls: "warn", text: "not installed" };
+      if (p.signedIn === false) return { cls: "warn", text: "installed, not signed in" };
+      return { cls: "good", text: `ready${p.version ? ` · ${p.version}` : ""}` };
+    }
+    if (id === "openai") {
+      if (probe.local.length) return { cls: "good", text: probe.local.map((s) => s.name).join(", ") + " running" };
+      return saved?.openai?.url ? { cls: "dim", text: "saved: " + saved.openai.url } : { cls: "dim", text: "no local server found" };
+    }
+    return saved?.functorial?.hasKey ? { cls: "good", text: "key saved" } : { cls: "soon", text: "coming soon" };
+  }
+
+  function renderOptions() {
+    list.replaceChildren(...CHOICES.map((c) => {
+      const row = el("label", "option" + (pick === c.id ? " on" : ""));
+      const radio = el("input");
+      radio.type = "radio";
+      radio.name = "agent";
+      radio.value = c.id;
+      radio.checked = pick === c.id;
+      radio.onchange = () => { pick = c.id; status(""); renderOptions(); renderDetail(); };
+      const text = el("span", "text");
+      const top = el("span", "top");
+      top.append(el("span", "name", c.name));
+      const b = badge(c.id);
+      if (b) top.append(el("span", "badge " + b.cls, b.text));
+      if (current?.backend === c.id) top.append(el("span", "badge now", "connected"));
+      text.append(top, el("span", "blurb", c.blurb));
+      row.append(radio, text);
+      return row;
+    }));
+  }
+
+  // A command to run in a terminal, with a button that copies it.
+  function step(label, cmd) {
+    const row = el("div", "step");
+    const code = el("code", null, cmd);
+    const copy = el("button", null, "Copy");
+    copy.type = "button";
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(cmd); copy.textContent = "Copied"; }
+      catch { getSelection()?.selectAllChildren(code); copy.textContent = "Selected"; }
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    };
+    row.append(el("span", "label", label), code, copy);
+    return row;
+  }
+
+  // A text field bound to form[pick][key].
+  function field(label, key, opts = {}) {
+    const row = el("label", "field");
+    const input = el("input");
+    input.type = opts.type ?? "text";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.placeholder = opts.placeholder ?? "";
+    input.value = form[pick][key] ?? "";
+    input.oninput = () => { form[pick][key] = input.value; status(""); };
+    row.append(el("span", null, label), input);
+    if (opts.note) row.append(el("span", "hint", opts.note));
+    return row;
+  }
+
+  // The model: a list when the server said what it has, a text field otherwise.
+  function modelField(models, placeholder) {
+    if (!models?.length) return field("Model", "model", { placeholder });
+    const row = el("label", "field");
+    const sel = el("select");
+    if (!models.includes(form[pick].model)) form[pick].model = models[0];
+    for (const m of models) { const o = el("option", null, m); o.value = m; o.selected = m === form[pick].model; sel.append(o); }
+    sel.onchange = () => { form[pick].model = sel.value; status(""); };
+    row.append(el("span", null, "Model"), sel);
+    return row;
+  }
+
+  function renderDetail() {
+    const kids = [];
+    const again = () => {
+      const b = el("button", null, "Check again");
+      b.type = "button";
+      b.onclick = () => { status("Looking again…"); send({ type: "agent-probe" }); };
+      return b;
+    };
+    if (pick === "claude" || pick === "codex") {
+      const p = probe?.[pick];
+      const name = pick === "claude" ? "Claude Code" : "Codex";
+      if (p && !p.installed) {
+        kids.push(el("p", null, `${name} is not on this machine, or not on the PATH catpad sees. In a terminal:`), step("Install", p.install), step("Sign in", p.signIn), again());
+      } else if (p && p.signedIn === false) {
+        kids.push(el("p", null, `${name} is installed, and not signed in. In a terminal:`), step("Sign in", p.signIn), again());
+      } else if (p) {
+        // Say exactly what it can reach: Claude Code gets catpad's tools only; Codex keeps its shell, read-only.
+        const reach = pick === "claude"
+          ? "with catpad's tools and nothing else: no shell, no file access"
+          : "with catpad's tools, and its own shell sandboxed read-only (it can read files, not change them)";
+        kids.push(el("p", "ok", `${name} ${p.version ?? ""} is installed${p.account ? ` and signed in with ${p.account}` : ""}. catpad runs it headless, ${reach}. Your own ${name} settings, hooks and MCP servers stay out.`));
+      }
+      kids.push(field("Model", "model", { placeholder: `${name}'s default`, note: pick === "claude" ? "Optional: sonnet, opus, or a full model name." : "Optional: a model your Codex account can use." }));
+    } else if (pick === "openai") {
+      const servers = probe?.local ?? [];
+      if (servers.length) {
+        const row = el("div", "servers");
+        row.append(el("span", "label", "Found:"));
+        for (const s of servers) {
+          const b = el("button", form.openai.url === s.url ? "on" : "", `${s.name} (${s.models.length} model${s.models.length === 1 ? "" : "s"})`);
+          b.type = "button";
+          b.onclick = () => { form.openai.url = s.url; form.openai.models = s.models; form.openai.model = s.models[0]; renderDetail(); };
+          row.append(b);
+        }
+        kids.push(row);
+      } else {
+        kids.push(el("p", null, "No model server answered on the usual ports (Ollama 11434, LM Studio 1234, llama.cpp 8080, vLLM 8000, Jan 1337). Start one, or give its URL."), again());
+      }
+      kids.push(field("Server URL", "url", { placeholder: "http://127.0.0.1:11434/v1" }));
+      kids.push(modelField(form.openai.models, "the model's name, e.g. qwen3:14b"));
+      kids.push(field("API key", "key", { type: "password", placeholder: saved?.openai?.hasKey ? "saved: leave empty to keep it" : "optional: most local servers want none" }));
+    } else if (pick === "functorial") {
+      // Not open yet: the way in is the sign-up page, and the fields are for whoever already has a key.
+      kids.push(el("p", null, "The Functorial Agent is a hosted agent for Lean and Mathlib, from the people who make catpad. It is not open yet."));
+      const notify = el("a", "notify", "Notify me in catpad when this is ready!");
+      notify.href = FUNCTORIAL_SIGNUP;
+      notify.target = "_blank";
+      notify.rel = "noopener";
+      notify.title = `Sign up at ${FUNCTORIAL_SIGNUP}`;
+      notify.onclick = (e) => { e.preventDefault(); openExternal(FUNCTORIAL_SIGNUP); };
+      kids.push(notify);
+      const more = el("details", "have-key");
+      more.open = !!saved?.functorial?.hasKey || !!form.functorial.key;
+      more.append(
+        el("summary", null, "I already have a key"),
+        el("p", null, "It runs on Functorial's servers: your notes and your Lean are sent there with each message."),
+        field("API key", "key", { type: "password", placeholder: saved?.functorial?.hasKey ? "saved: leave empty to keep it" : "your Functorial API key" }),
+        modelField(form.functorial.models, "Functorial's default"),
+        field("Endpoint", "url", { placeholder: "https://agent.functorial.inc/v1", note: "Change it only for a staging or self-hosted endpoint." }),
+      );
+      kids.push(more);
+    } else if (pick === "none") {
+      kids.push(el("p", null, "catpad works without an agent: write the Lean, and Lean checks it and the diagrams draw. Connect one here whenever you want."));
+    }
+    detail.replaceChildren(...kids);
+    goB.textContent = pick === "none" ? "Use no agent" : current?.backend === pick ? "Reconnect" : "Connect";
+  }
+
+  const choice = () => {
+    const f = form[pick];
+    return { backend: pick, model: f.model || "", url: f.url || "", key: f.key || "" };
+  };
+
+  testB.onclick = () => { if (busy || !pick) return; sending(true); status("Testing…"); send({ type: "agent-test", choice: choice() }); };
+  $("#connect-form").onsubmit = (e) => {
+    e.preventDefault();
+    if (busy || !pick) return;
+    sending(true);
+    status("Connecting…");
+    send({ type: "agent-connect", choice: choice() });
+  };
+  $("#connect-close").onclick = () => dlg.close();
+  // A click on the backdrop closes it, as Escape does.
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+
+  return {
+    open() {
+      if (ws?.readyState !== 1) return toast("Not connected to the server.");
+      for (const k of Object.keys(form)) form[k] = {};
+      probe = saved = null;
+      current = agent.info();
+      pick = current && current.backend !== "none" ? current.backend : null;
+      sending(false);
+      status("Looking for agents on this machine…");
+      renderOptions();
+      detail.replaceChildren();
+      if (!dlg.open) dlg.showModal();
+      send({ type: "agent-probe" });
+    },
+    onProbe(m) {
+      probe = m.probe;
+      saved = m.saved;
+      current = m.current;
+      // What was saved is where the fields start. Keys stay on the server.
+      for (const k of ["claude", "codex"]) form[k].model ??= saved?.[k]?.model ?? "";
+      for (const k of ["openai", "functorial"]) { form[k].url ??= saved?.[k]?.url ?? ""; form[k].model ??= saved?.[k]?.model ?? ""; }
+      if (!form.openai.url && probe.local[0]) { form.openai.url = probe.local[0].url; form.openai.models = probe.local[0].models; }
+      else form.openai.models ??= probe.local.find((s) => s.url === form.openai.url)?.models;
+      pick ??= best();
+      status("");
+      renderOptions();
+      renderDetail();
+    },
+    onTest(m) {
+      sending(false);
+      status(m.text, m.ok ? "good" : "bad");
+      if (m.models?.length && (pick === "openai" || pick === "functorial")) { form[pick].models = m.models; renderDetail(); }
+    },
+    onConnect(m) {
+      sending(false);
+      if (!m.ok) return status(m.text, "bad");
+      dlg.close();
+      toast(m.text);
+    },
+  };
+})();
+
+// ---------- menus ----------
+//
+// The commands of the menus. In the macOS app they come from its menu bar
+// (src/main/index.ts) as `command` messages; everywhere else the page draws
+// File and AI menus of its own in the header. Either way they end up here,
+// and each does what the button for it does.
+
+const COMMANDS = {
+  "project-new": () => proj.run("project-new"),
+  "project-example": () => proj.run("project-example"),
+  "project-import": () => proj.run("project-import"),
+  "project-export": () => proj.run("project-export"),
+  "projects-open": () => proj.show(true),
+  "history-open": () => hist.show(true),
+  "agent-connect": () => connectAgent.open(),
+  "agent-stop": () => send({ type: "agent-stop" }),
+  "agent-new": () => send({ type: "agent-reset" }),
+  "quick-formalize": () => agent.ask(QUICK.formalize, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
+  "quick-explore": () => agent.ask(QUICK.explore, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
+  "quick-draw": () => agent.ask(QUICK.draw, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
+  "notes-toggle": () => $("#collapse").click(),
+};
+const runCommand = (name) => COMMANDS[name]?.();
+
+// The page's own menu bar: the same File and AI menus as the app's.
+const menubar = (() => {
+  const bar = $("#menubar");
+  const MENUS = [
+    ["File", [["New Project", "project-new"], ["Open Example", "project-example"], ["Import Project…", "project-import"], ["Export Project…", "project-export"], null, ["Projects…", "projects-open"], ["History…", "history-open"]]],
+    ["AI", [["Connect Your Agent…", "agent-connect"], null, ["Formalize the Notes", "quick-formalize"], ["Explore the Notes", "quick-explore"], ["Draw the Lean", "quick-draw"], null, ["Stop the Agent", "agent-stop"], ["New Conversation", "agent-new"]]],
+  ];
+  // Which commands can run now: the rest are shown, and greyed.
+  const can = (name) =>
+    name.startsWith("quick-") ? agent.canAsk()
+    : name === "agent-stop" ? agent.busy()
+    : name.startsWith("project-") || name === "agent-new" ? !agent.busy()
+    : true;
+  let open = null;
+  const close = () => { open?.pop.remove(); open?.btn.setAttribute("aria-expanded", "false"); open = null; };
+  for (const [label, items] of MENUS) {
+    const btn = el("button", "menu-btn", label);
+    btn.type = "button";
+    btn.setAttribute("aria-haspopup", "menu");
+    btn.setAttribute("aria-expanded", "false");
+    btn.onclick = () => {
+      const was = open?.btn === btn;
+      close();
+      if (was) return;
+      const pop = el("div", "menu");
+      pop.setAttribute("role", "menu");
+      for (const it of items) {
+        if (!it) { pop.append(el("div", "sep")); continue; }
+        const b = el("button", null, it[0]);
+        b.type = "button";
+        b.setAttribute("role", "menuitem");
+        b.disabled = !can(it[1]);
+        b.onclick = () => { close(); runCommand(it[1]); };
+        pop.append(b);
+      }
+      const r = btn.getBoundingClientRect();
+      pop.style.left = r.left + "px";
+      pop.style.top = r.bottom + 4 + "px";
+      document.body.append(pop);
+      btn.setAttribute("aria-expanded", "true");
+      open = { btn, pop };
+      pop.querySelector("button:not(:disabled)")?.focus();
+    };
+    // Once a menu is open, moving to another menu's name opens that one, as a menu bar does.
+    btn.onmouseenter = () => { if (open && open.btn !== btn) btn.click(); };
+    bar.append(btn);
+  }
+  document.addEventListener("pointerdown", (e) => { if (open && !open.pop.contains(e.target) && !bar.contains(e.target)) close(); });
+  document.addEventListener("keydown", (e) => {
+    if (!open) return;
+    if (e.key === "Escape") { close(); return; }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const all = [...open.pop.querySelectorAll("button:not(:disabled)")];
+      const i = all.indexOf(document.activeElement);
+      all[(i + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length]?.focus();
+    }
+  });
+  return { show(on) { bar.hidden = !on; } };
+})();
 
 // ---------- layout: three columns, the first one foldable ----------
 
@@ -1758,8 +2368,10 @@ let ws;
 const send = (m) => ws?.readyState === 1 && ws.send(JSON.stringify(m));
 
 function connect() {
-  ws = new WebSocket(`ws://${location.host}/ws`);
-  ws.onopen = () => { link.send("OPEN"); agent.connected(true); notes.push(); };
+  // The desktop app's own window says so, to get its menu bar's commands (server.ts `command`).
+  const win = new URLSearchParams(location.search).get("window") === "app" ? "?window=app" : "";
+  ws = new WebSocket(`ws://${location.host}/ws${win}`);
+  ws.onopen = () => { link.send("OPEN"); agent.connected(true); };
   ws.onmessage = (e) => receive(JSON.parse(e.data));
   ws.onclose = () => { link.send("CLOSE"); sync.send("RESET"); agent.connected(false); setTimeout(connect, 1500); };
 }
@@ -1774,6 +2386,7 @@ async function waitForLean() {
       try {
         const s = await (await fetch("/api/status")).json();
         leanError = s.error ?? null;
+        leanNote = s.note ?? null;
         if (s.error) return paintStatus();
         if (s.ready) { link.send("UP"); sync.send("RESET"); return check(); }
       } catch {}
@@ -1789,11 +2402,11 @@ async function waitForLean() {
 let timer, sent = null;
 function check() {
   clearTimeout(timer);
-  if (!link.is("ready") || ws.readyState !== 1 || !sync.is("dirty")) return;
+  if (!loaded || !link.is("ready") || ws.readyState !== 1 || !sync.is("dirty")) return;
   sent = editor.value;
   progress = null;
   sync.send("SEND");
-  send({ type: "check", seq: ++state.seq, code: sent });
+  send({ type: "check", seq: ++state.seq, code: sent, project: proj.id() });
 }
 
 function receive(m) {
@@ -1802,7 +2415,17 @@ function receive(m) {
   if (m.type === "goal") return goal.show(m);
   if (m.type === "complete") return complete.show(m);
   // The agent's messages are about the conversation, not about one buffer: no seq.
-  if (m.type === "hello") return agent.hello(m);
+  if (m.type === "hello") { agent.hello(m); proj.hello(m); menubar.show(m.menus !== "native"); return showPad(m.pad.notes, m.pad.code); }
+  if (m.type === "command") return runCommand(m.name);
+  if (m.type === "agent-info") return agent.setInfo(m.agent);
+  if (m.type === "agent-probe") return connectAgent.onProbe(m);
+  if (m.type === "agent-test") return connectAgent.onTest(m);
+  if (m.type === "agent-connect") return connectAgent.onConnect(m);
+  if (m.type === "projects") return proj.set(m);
+  if (m.type === "project") return openedProject(m);
+  if (m.type === "project-note") return proj.say(m.text);
+  if (m.type === "project-file") return proj.download(m.file, m.text);
+  if (m.type === "update") return upd.set(m);
   if (m.type === "agent") return agent.event(m.ev);
   if (m.type === "buffer") { focusNext = m.focus ?? null; return applyBuffer(m.code); }
   if (m.type === "draw-note") return drawNote(m.text);
@@ -1847,8 +2470,7 @@ function receive(m) {
 // ---------- start ----------
 
 editor.on(
-  (v) => {
-    store.set(STORE, v);
+  () => {
     sync.send("EDIT");
     clearTimeout(timer);
     timer = setTimeout(check, 250);
@@ -1862,26 +2484,7 @@ editor.on(
   },
 );
 
-const example = async (path) => { try { const r = await fetch(path); return r.ok ? await r.text() : ""; } catch { return ""; } };
-
-// Both halves of the example: the identity as pasted, and its Lean. As an edit, so Undo brings the old buffer back.
-$("#reset").onclick = async () => {
-  const [n, code] = await Promise.all([example(EXAMPLE_NOTES), example(EXAMPLE)]);
-  notes.set(n);
-  applyBuffer(code, { flash: false });
-};
-
-(async () => {
-  // Before the rename this was the diagram explorer. Its buffer comes along, once.
-  if (store.get(STORE) == null && store.get(OLD_STORE) != null) {
-    store.set(STORE, store.get(OLD_STORE));
-    try { localStorage.removeItem(OLD_STORE); } catch {}
-  }
-  const [code, n] = [store.get(STORE), store.get(NOTES)];
-  notes.ta.value = n ?? (await example(EXAMPLE_NOTES));
-  editor.set(code ?? (await example(EXAMPLE)));
-  renderDiagrams();
-  inspect();
-  paintTools();
-  connect();
-})();
+renderDiagrams();
+inspect();
+paintTools();
+connect();

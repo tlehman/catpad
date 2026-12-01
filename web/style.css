@@ -69,6 +69,7 @@ body.resizing iframe, body.resizing svg { pointer-events: none; }
 .bands div, .flashes div { position: absolute; left: 0; right: 0; height: var(--lh); }
 .flashes div { background: var(--cur-soft); animation: flash 1.6s ease-out forwards; }
 @keyframes flash { 0%, 30% { background: var(--flash); } 100% { background: transparent; } }
+.flashes .peek { background: var(--cur-soft); box-shadow: inset 3px 0 0 var(--cur); animation: none; }
 .bands .sel { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
 .bands .cur { background: var(--cur-soft); }
 .marks mark { color: transparent; background: none; border-radius: 3px; }
@@ -252,6 +253,9 @@ svg .halo.sel.cur, svg .halo.sel.hov { fill: var(--accent-soft); stroke: var(--a
 .tool .sum { flex: 0 1 auto; }
 .tool .res { flex: 1 1 0; }
 .tool .res:not(:empty)::before { content: "→ "; }
+/* A place in the buffer the conversation names: hover lights its lines, a click goes there. */
+a.lref { color: var(--cur); text-decoration: underline dotted; text-underline-offset: 2px; cursor: pointer; }
+a.lref:hover { text-decoration-style: solid; background: var(--cur-soft); border-radius: 3px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 #working { flex: none; display: flex; align-items: center; gap: .45rem; padding: .3rem .8rem; font-size: .8rem; color: var(--cur); border-top: 1px solid var(--line); }
 #working .dot { flex: none; width: .55rem; height: .55rem; border-radius: 50%; background: currentColor; animation: blink 1s ease-in-out infinite; }
@@ -267,7 +271,92 @@ svg .halo.sel.cur, svg .halo.sel.hov { fill: var(--accent-soft); stroke: var(--a
 #nobackend { border-top: 1px solid var(--line); padding: .6rem .8rem; color: var(--dim); font-size: .85rem; white-space: pre-wrap; background: var(--panel); }
 
 /* ---- history: the tree of commits, newest first, a lane for each branch ---- */
-#history { position: fixed; top: 2.7rem; right: .9rem; z-index: 15; width: min(32rem, calc(100vw - 1.8rem)); max-height: 80vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 24px #0000004d; overflow: hidden; }
+aside.panel { position: fixed; top: 2.7rem; z-index: 15; max-height: 80vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 24px #0000004d; overflow: hidden; }
+#history { right: .9rem; width: min(32rem, calc(100vw - 1.8rem)); }
+
+/* ---- the header's version, update and project ---- */
+header #version { border: 0; padding: 0; font-size: .8rem; font-family: var(--mono); }
+header #project-btn { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+header #update-btn { font-size: .8rem; }
+.toast { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); z-index: 30; max-width: min(40rem, calc(100vw - 2rem)); padding: .45rem .8rem; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 24px #0000004d; font-size: .85rem; white-space: pre-wrap; }
+
+/* ---- the page's own menus (the browser, and Linux): File and AI ---- */
+#menubar { display: flex; gap: .1rem; align-self: center; }
+#menubar .menu-btn { border-color: transparent; color: var(--ink); font-size: .85rem; padding: .1rem .5rem; }
+#menubar .menu-btn[aria-expanded="true"] { background: var(--cur-soft); border-color: var(--line); }
+.menu { position: fixed; z-index: 25; min-width: 14rem; padding: .25rem; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 24px #0000004d; }
+.menu button { border: 0; border-radius: 5px; text-align: left; color: var(--ink); padding: .3rem .6rem; font-size: .85rem; }
+.menu button:hover:not(:disabled), .menu button:focus-visible { background: var(--cur); color: #fff; outline: none; }
+.menu .sep { height: 1px; background: var(--line); margin: .25rem .3rem; }
+#backend { cursor: pointer; }
+#backend:hover { color: var(--ink); text-decoration: underline dotted; }
+#nobackend p { margin: 0 0 .5rem; }
+
+/* ---- connect your agent ---- */
+dialog#connect { width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 3rem); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--ink); box-shadow: 0 12px 48px #00000066; }
+dialog#connect::backdrop { background: #0000004d; }
+#connect-form { display: flex; flex-direction: column; max-height: calc(100vh - 3rem); }
+#connect .head { display: flex; align-items: center; padding: .9rem 1.1rem .2rem; }
+#connect h2 { flex: 1; margin: 0; font-size: 1.05rem; }
+#connect .x { border: 0; font-size: 1.2rem; line-height: 1; padding: .1rem .4rem; }
+#connect .lede { margin: 0; padding: 0 1.1rem .7rem; color: var(--dim); font-size: .88rem; }
+#connect-options { display: flex; flex-direction: column; gap: .35rem; padding: 0 1.1rem; overflow: auto; }
+#connect .option { display: flex; gap: .65rem; align-items: flex-start; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+#connect .option:hover { border-color: var(--dim); }
+#connect .option.on { border-color: var(--cur); background: var(--cur-soft); }
+#connect .option input { margin-top: .2rem; accent-color: var(--cur); }
+#connect .option .text { display: flex; flex-direction: column; min-width: 0; }
+#connect .option .top { display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem; }
+#connect .option .name { font-weight: 600; }
+#connect .option .blurb { color: var(--dim); font-size: .82rem; }
+#connect .badge { font-size: .72rem; padding: 0 .45em; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+#connect .badge.good { color: var(--good); }
+#connect .badge.warn { color: var(--warn); }
+#connect .badge.dim { color: var(--dim); }
+#connect .badge.now { color: var(--cur); background: var(--cur-soft); }
+#connect .badge.soon { color: var(--accent); background: var(--accent-soft); }
+#connect a.notify { align-self: flex-start; color: var(--accent); border: 1px solid currentColor; border-radius: 6px; padding: .35rem .75rem; text-decoration: none; font-weight: 600; font-size: .9rem; }
+#connect a.notify:hover { background: var(--accent-soft); }
+#connect details.have-key summary { cursor: pointer; color: var(--dim); font-size: .85rem; }
+#connect details.have-key > * + * { margin-top: .5rem; }
+#connect-detail { display: flex; flex-direction: column; gap: .5rem; padding: .8rem 1.1rem; overflow: auto; }
+#connect-detail:empty { display: none; }
+#connect-detail p { margin: 0; font-size: .88rem; }
+#connect-detail p.ok { color: var(--dim); }
+#connect-detail > button { align-self: flex-start; font-size: .82rem; }
+#connect .step { display: grid; grid-template-columns: 4.5rem 1fr auto; align-items: center; gap: .5rem; }
+#connect .step .label { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+#connect .step code { font: 12.5px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; overflow-x: auto; white-space: nowrap; user-select: all; }
+#connect .step button { font-size: .8rem; }
+#connect .servers { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+#connect .servers .label { font-size: .82rem; color: var(--dim); }
+#connect .servers button { font-size: .82rem; }
+#connect .servers button.on { color: var(--cur); border-color: var(--cur); background: var(--cur-soft); }
+#connect .field { display: flex; flex-direction: column; gap: .15rem; }
+#connect .field > span:first-child { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+#connect .field input, #connect .field select { font: 13px var(--mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; outline: none; }
+#connect .field input:focus, #connect .field select:focus { border-color: var(--cur); }
+#connect .field .hint { font-size: .78rem; color: var(--dim); }
+#connect .foot { display: flex; align-items: center; gap: .5rem; padding: .7rem 1.1rem .9rem; border-top: 1px solid var(--line); }
+#connect-status { font-size: .85rem; color: var(--dim); min-width: 0; }
+#connect-status.good { color: var(--good); }
+#connect-status.bad { color: var(--bad); }
+
+/* ---- projects ---- */
+#projects { left: .9rem; width: min(26rem, calc(100vw - 1.8rem)); }
+#project-name-row { display: flex; align-items: center; gap: .5rem; padding: .5rem .8rem; border-bottom: 1px solid var(--line); }
+#project-name-row span { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+#project-name { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .15rem .5rem; outline: none; }
+#project-name:focus { border-color: var(--cur); }
+#projects .actions { display: flex; flex-wrap: wrap; gap: .4rem; padding: .5rem .8rem; border-bottom: 1px solid var(--line); }
+#projects .actions button { font-size: .8rem; }
+#project-list { overflow: auto; }
+.project { display: flex; align-items: baseline; gap: .6rem; width: 100%; text-align: left; border: 0; border-radius: 0; padding: .4rem .8rem; color: var(--ink); }
+.project:hover { background: var(--cur-soft); }
+.project.on { background: var(--accent-soft); cursor: default; }
+.project .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project.on .what { font-weight: 600; }
+.project .meta { flex: none; color: var(--dim); font: 11.5px var(--mono); }
 #commit-form { display: flex; gap: .4rem; padding: .5rem .8rem; border-bottom: 1px solid var(--line); }
 #commit-msg, #branches input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .15rem .5rem; outline: none; }
 #commit-msg:focus, #branches input:focus { border-color: var(--cur); }
