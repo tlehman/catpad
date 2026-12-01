@@ -131,6 +131,12 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/appimage.sh 2>&1 | tee -a "build-${{ matrix.platform }}.log"
 
+      - name: Does it start
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y xvfb >/dev/null; fi
+          bash scripts/smoke.sh ${{ runner.os == 'Linux' && 'linux' || 'macos' }} 2>&1 | tee -a "build-${{ matrix.platform }}.log"
+
       - name: Downloads and checksums
         shell: bash
         run: |
