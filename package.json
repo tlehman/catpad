@@ -1,6 +1,6 @@
 {
   "name": "catpad",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A category theory notepad: notes, an agent, checked Lean 4 and drawn diagrams, kept in sync.",
   "private": true,
   "type": "module",

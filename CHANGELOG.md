@@ -2,6 +2,21 @@
 
 Every release of catpad, newest first. `scripts/release.ts` writes an entry when it cuts one; the release workflow attaches each platform's full build log and the files' SHA-256 sums to the GitHub release.
 
+## v0.2.1 (2026-12-01)
+
+Cut from `87b7c93`, 2 commits since v0.2.0.
+
+- Lean editor: find in the buffer (⌘F, Ctrl+F) and folding of theorems, defs, diagrams, sections and comments (`87b7c93`)
+  - Find: ⌘F on macOS, Ctrl+F elsewhere, opens a find bar over the editor, starting from the selection. Enter and Shift+Enter (or ⌘G, F3) step through the matches, and Escape closes it with the match selected.
+  - Find: match case and regular expression toggles, a count of the matches, and the editor's `\name` abbreviations in what is typed, so `\to` finds →.
+  - Find: it looks through folded text too, and going to a match there opens its fold.
+  - Folding: a handle in the gutter for every command that starts in the first column and has lines under it (theorem, def, example, instance, structure, diagram, …), for a namespace, section or mutual block down to its `end`, and for a comment of several lines.
+  - Folding: ⌥⌘[ and ⌥⌘] (Ctrl+Shift+[ and ]) fold and unfold what the caret is in, Alt-click on a handle does every region at once, and a click on a fold's "⋯ n lines" opens it.
+  - Folding: a fold's first line can still be edited, copy and cut take what it hides along, an error inside it shows on its first line, and the agent's rewrites leave the folds they do not reach shut.
+  - Folding: folds are steps of the undo history, so undo and redo go through them in order.
+  - Menus: Find… and Find Next in Edit, Fold All and Unfold All in View.
+- Release: the tag check runs in bash on Windows too (`900a28c`)
+
 ## v0.2.0 (2026-12-01)
 
 Cut from `d425a19`, 8 commits since v0.1.0.
