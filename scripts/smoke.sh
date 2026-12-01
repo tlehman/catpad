@@ -32,19 +32,27 @@ case "$os" in
 esac
 pid=$!
 
+# The launcher may hand over and exit (on Linux it installs the app first), so
+# what is waited for is the server, not the process that was started.
 ok=""
-for i in $(seq 1 120); do
+for i in $(seq 1 150); do
   if s=$(curl -fsS "http://127.0.0.1:$port/api/status" 2>/dev/null); then ok="$s"; break; fi
-  if ! kill -0 "$pid" 2>/dev/null; then break; fi
   sleep 1
 done
 
 page=$(curl -fsS "http://127.0.0.1:$port/" 2>/dev/null | grep -c "<title>catpad</title>" || true)
-kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
 
 echo "--- the app's output"
-tail -40 "$log"
+tail -60 "$log"
+echo "--- running"
+ps -eo pid,ppid,args | grep -iE "catpad|launcher|bun " | grep -v grep | cut -c1-200 || true
+if [ "$os" = linux ]; then
+  echo "--- installed"
+  ls -la "$HOME/.local/share/inc.functorial.catpad/stable/app" "$HOME/.local/share/inc.functorial.catpad/stable/app/bin" 2>&1 | head -30
+  cat "$HOME/.local/share/applications/catpad.desktop" 2>/dev/null || true
+fi
 echo "---"
+kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
 if [ -z "$ok" ]; then echo "smoke: the app did not answer on port $port" >&2; exit 1; fi
 echo "smoke: /api/status → $ok"
 echo "$ok" | grep -q "\"version\":\"$version\"" || { echo "smoke: expected version $version" >&2; exit 1; }

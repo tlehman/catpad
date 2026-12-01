@@ -24,13 +24,34 @@ On the diagrams, each part is bound to a Lean term:
 - Math in a comment, written `$inline$` or `$$display$$`, is typeset in place. Put the caret in it to see and edit its source.
 - Draw in a diagram, and the lines of its `diagram` block are written in the code. See "Drawing".
 
+## Install
+
+catpad is a desktop app for macOS (Apple silicon) and Linux (x86-64). One line installs the newest release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install.sh | sh
+```
+
+On macOS this puts catpad in Applications and opens it. On Linux it unpacks the AppImage into `~/.local/share/catpad`, so it needs no FUSE, and adds catpad to your applications menu and to `~/.local/bin`. The script is [scripts/install.sh](scripts/install.sh "the installer"), short enough to read before you run it. Run it again to reinstall. After that the app updates itself.
+
+The first time catpad starts, it checks for what it needs on the machine, Lean (elan), tectonic and poppler, and offers to install what is missing. Then it downloads Mathlib's prebuilt cache, several GB, once.
+
+### Or download it
+
+Each [release](https://github.com/tlehman/catpad/releases/latest "the newest release") has:
+
+- `catpad-macos-arm64.dmg`: open it and drag catpad to Applications. The app is not signed with an Apple Developer ID yet, so the first time it is blocked: open System Settings → Privacy & Security, and press Open Anyway next to catpad. The one-line installer above does not ask, because the files it downloads are not quarantined.
+- `catpad-x86_64.AppImage`: `chmod +x catpad-x86_64.AppImage`, then run it. It carries its own Chromium, so it needs nothing from the distribution but glibc 2.36 or newer (Debian 12, Ubuntu 23.04, Fedora 37 and later) and FUSE 2 (`libfuse2`, or `libfuse2t64` on Ubuntu 24.04). Without FUSE, run it with `--appimage-extract-and-run`, or use the installer.
+
+Each release also has the full build log for each platform and `SHA256SUMS`.
+
+## Run it from source
+
 ```sh
 ./run.sh        # http://127.0.0.1:8792/   (PORT changes it)
 ```
 
-Or install the desktop app from the [releases](https://github.com/tlehman/catpad/releases "catpad's releases"), for macOS and Linux. It updates itself. See "The desktop app".
-
-## Requirements
+This is the way on an Intel Mac, on an older Linux, and for working on catpad. It needs:
 
 - bun
 - tectonic
@@ -41,8 +62,6 @@ Or install the desktop app from the [releases](https://github.com/tlehman/catpad
 - An agent backend, if you want the agent (see "The agent")
 
 `run.sh` checks for each tool and prints how to install what is missing.
-
-## Install
 
 ### macOS (Homebrew)
 
@@ -303,9 +322,12 @@ catpad is also an [Electrobun](https://electrobun.dev "Electrobun: desktop apps 
 - a free port, so a checkout running on 8792 is not in the way
 - setting up Lean on the first start: it copies the Lake project's files to `lean/` in the data directory and runs `lake update`, which downloads Mathlib's cache (several GB, once). Set `CATPAD_LEAN_DIR` in `config.env` to reuse a Mathlib you already have
 - a file dialog for Import, and Export that shows the file in Finder or the file manager
-- a menu bar on macOS: File (New Project ⌘N, Open Example, Import ⌘O, Export ⌘E, Projects ⌘P, History ⌘Y), Edit, AI (Connect Your Agent ⌘K, Formalize, Explore, Draw, Stop, New Conversation), View (show or hide the notes ⌘B) and Window. Its commands go to the app's own window, which does what its buttons do. In a browser, and in the app on Linux, the page has the same File and AI menus in its header
+- a menu bar on macOS: File (New Project ⌘N, Open Example, Import ⌘O, Export ⌘E, Projects ⌘P, History ⌘Y), Edit, AI (Connect Your Agent ⌘K, Formalize, Explore, Draw, Stop, New Conversation), View (Zoom In ⌘=, Zoom Out ⌘−, Actual Size ⌘0, show or hide the notes ⌘B) and Window. Its commands go to the app's own window, which does what its buttons do. In a browser, and in the app on Linux, the page has the same File, AI and View menus in its header
+- zoom: the webview's own page zoom, so the text and the diagrams grow together and stay lined up. It is kept across launches
 
-The app does not bring Lean, tectonic or poppler with it. Install those as in "Install".
+The app does not bring Lean, tectonic or poppler with it: they are large, and they are programs of their own. "Set up catpad", which opens by itself when one is missing, installs elan and tectonic with their own installers, poppler with Homebrew on macOS, and shows the command to run on Linux, where poppler needs your password. `setup.ts` has the list.
+
+The icon is a commuting triangle in Functorial's style: a black rounded square and a heavy white mark with Computer Modern arrowheads, the heads taken from Functorial's ⟹. `scripts/icon.ts` draws it, and writes the macOS icon set, the Linux icon and the favicons.
 
 ```sh
 bun install
@@ -324,7 +346,16 @@ bun run release patch     # 0.1.0 → 0.1.1   (minor, major, or an exact version
 git push origin main v0.1.1
 ```
 
-`scripts/release.ts` checks that the tree is clean and on main, writes the version and the changelog entry, commits, and tags. `--dry-run` shows the entry and changes nothing. Pushing the tag starts `.github/workflows/release.yml`, which builds the app on macOS (Apple silicon) and Linux (x86-64, built on Ubuntu 22.04 so it runs on any distribution with glibc 2.35 or newer, GTK 3 and WebKitGTK 4.1), and publishes a GitHub release with the installers, the update bundles, each platform's full build log and `SHA256SUMS`. A version with a pre-release suffix is published as a pre-release.
+`scripts/release.ts` checks that the tree is clean and on main, writes the version and the changelog entry, commits, and tags. `--dry-run` shows the entry and changes nothing. Pushing the tag starts `.github/workflows/release.yml`, which builds the app on macOS (Apple silicon) and Linux (x86-64, on Ubuntu 24.04, with Chromium inside), wraps the Linux build as an AppImage (`scripts/appimage.sh`), starts each packaged app and checks that catpad answers (`scripts/smoke.sh`), and only then publishes the release: the DMG, the AppImage, the update bundles, each platform's full build log and `SHA256SUMS`. A version with a pre-release suffix is published as a pre-release. Actions → Release → Run workflow builds and checks without publishing.
+
+### Signing for macOS
+
+Without an Apple Developer ID the app is signed ad hoc (`scripts/postwrap.ts`): macOS opens a downloaded copy only after the user allows it once. With one, the release workflow signs and notarizes it, and a downloaded DMG opens like any other app. It needs these repository secrets (Settings → Secrets and variables → Actions):
+
+- `MACOS_CERTIFICATE`: the Developer ID Application certificate with its key, exported from Keychain Access as a .p12, then `base64 -i cert.p12`
+- `MACOS_CERTIFICATE_PASSWORD`: the .p12's password
+- `MACOS_DEVELOPER_ID`: the certificate's name, `Developer ID Application: Your Name (TEAMID)`
+- `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY`: an App Store Connect API key (Users and Access → Integrations), for notarizing; the last is the .p8 file's text
 
 catpad looks for a newer release when it starts and every six hours, and the version in the header checks when you click it. When there is one, an "Update to vX.Y.Z" button appears. Pressing it commits and saves the pad first, and then:
 
