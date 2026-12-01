@@ -6,7 +6,7 @@
 #
 #   scripts/smoke.sh linux   the AppImage, under a virtual display
 #   scripts/smoke.sh macos   the built app bundle
-#   scripts/smoke.sh windows the built app's launcher (in Git Bash)
+#   scripts/smoke.sh windows the installer in the Setup zip (in Git Bash)
 #
 # Lean is not set up for this (CATPAD_AUTO_SETUP=0): what is checked is the app.
 set -euo pipefail
@@ -40,9 +40,14 @@ case "$os" in
     "$app/Contents/MacOS/launcher" >"$log" 2>&1 &
     ;;
   windows)
-    launcher=$(find build -ipath "*stable-win*" -iname "launcher.exe" | head -1)
-    [ -n "$launcher" ] || { echo "smoke: no launcher.exe under build/" >&2; find build -maxdepth 5 >&2; exit 1; }
-    "$launcher" >"$log" 2>&1 &
+    # What a user downloads: the zip with Electrobun's installer in it. The
+    # installer puts the app in %LOCALAPPDATA% and starts it.
+    zip=$(ls artifacts/*Setup.zip | head -1)
+    setup_dir=$(mktemp -d)
+    (cd "$setup_dir" && unzip -q "$OLDPWD/$zip")
+    installer=$(find "$setup_dir" -iname "*Setup.exe" | head -1)
+    [ -n "$installer" ] || { echo "smoke: no installer in $zip" >&2; find "$setup_dir" >&2; exit 1; }
+    "$installer" >"$log" 2>&1 &
     ;;
   *) echo "smoke: linux, macos or windows" >&2; exit 2 ;;
 esac
@@ -74,6 +79,7 @@ if [ "$os" = windows ]; then
   # Windows programs are not in Git Bash's process groups: end the launcher's tree, and its bun.
   taskkill //F //T //PID "$(cat /proc/$pid/winpid 2>/dev/null || echo 0)" >/dev/null 2>&1 || true
   taskkill //F //IM launcher.exe >/dev/null 2>&1 || true
+  taskkill //F //IM bun.exe >/dev/null 2>&1 || true
 else
   kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
   # The app the installer started may be in a group of its own.
