@@ -42,24 +42,19 @@ case "$(uname -s)-$(uname -m)" in
       say "On an older system, run catpad from source: see the README."
       exit 1
     fi
-    home="${XDG_DATA_HOME:-$HOME/.local/share}"
-    dir="$home/catpad"
+    app="${XDG_DATA_HOME:-$HOME/.local/share}/inc.functorial.catpad/stable/app"
     bin="$HOME/.local/bin"
     say "downloading the newest release (about 230 MB: Chromium comes with it)"
     curl -fL --progress-bar -o "$tmp/catpad.AppImage" "$base/catpad-x86_64.AppImage"
     chmod +x "$tmp/catpad.AppImage"
-    # Unpacked once, so it runs without FUSE and starts faster than the AppImage would.
-    (cd "$tmp" && ./catpad.AppImage --appimage-extract >/dev/null)
-    rm -rf "$dir"
-    mkdir -p "$(dirname "$dir")" "$bin" "$home/applications" "$home/icons/hicolor/512x512/apps"
-    mv "$tmp/squashfs-root" "$dir"
-    ln -sf "$dir/AppRun" "$bin/catpad"
-    cp "$dir/catpad.png" "$home/icons/hicolor/512x512/apps/catpad.png"
-    sed "s|^Exec=.*|Exec=$dir/AppRun %F|" "$dir/catpad.desktop" > "$home/applications/catpad.desktop"
-    command -v update-desktop-database >/dev/null && update-desktop-database "$home/applications" 2>/dev/null || true
-    say "installed in $dir"
+    # Unpacked here rather than mounted, so it needs no FUSE. Its AppRun installs
+    # the app where it updates itself, with an entry in the applications menu.
+    (cd "$tmp" && ./catpad.AppImage --appimage-extract >/dev/null && ./squashfs-root/AppRun --install)
+    mkdir -p "$bin"
+    ln -sf "$app/bin/launcher" "$bin/catpad"
+    say "installed in $app"
     case ":$PATH:" in *":$bin:"*) ;; *) say "add $bin to your PATH to start it as \`catpad\`" ;; esac
-    say "start it from your applications menu, or run: $bin/catpad"
+    say "start it from your applications menu, or run: catpad"
     ;;
   *)
     say "there is no build for $(uname -s) $(uname -m). Run it from source: see the README."

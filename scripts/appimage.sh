@@ -37,12 +37,28 @@ StartupWMClass=catpad
 EOF
 cp "$dir/catpad.desktop" "$dir/usr/share/applications/"
 
+# The version this AppImage carries, for AppRun to compare with what is installed.
+bun -e 'console.log(require("./package.json").version)' > "$dir/version"
+
+# On Linux, Electrobun's launcher is an installer: run, it unpacks the app into
+# ~/.local/share/inc.functorial.catpad/stable/app, adds a desktop entry, and
+# exits. The app updates itself there. So AppRun installs when nothing is
+# installed, or when this AppImage is newer than what is (never older: an app
+# that updated itself is left as it is), and then starts the installed app.
+# `AppRun --install` installs and stops there (scripts/install.sh uses it).
 cat > "$dir/AppRun" <<EOF
 #!/bin/sh
-# The AppImage is mounted read-only; Electrobun's launcher unpacks and updates
-# the app in the user's data directory, so nothing is written here.
 here="\$(dirname "\$(readlink -f "\$0")")"
-exec "\$here/usr/lib/catpad/$rel" "\$@"
+app="\${XDG_DATA_HOME:-\$HOME/.local/share}/inc.functorial.catpad/stable/app"
+mine=\$(cat "\$here/version")
+have=\$(sed -n 's/.*"version" *: *"\\([^"]*\\)".*/\\1/p' "\$app/Resources/version.json" 2>/dev/null)
+newest=\$(printf '%s\\n%s\\n' "\$mine" "\${have:-0}" | sort -V | tail -1)
+if [ ! -x "\$app/bin/launcher" ] || [ "\$newest" = "\$mine" -a "\$have" != "\$mine" ]; then
+  echo "catpad: installing \$mine in \$app"
+  "\$here/usr/lib/catpad/$rel" || exit 1
+fi
+[ "\${1:-}" = --install ] && exit 0
+exec "\$app/bin/launcher" "\$@"
 EOF
 chmod +x "$dir/AppRun"
 

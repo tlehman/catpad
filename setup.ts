@@ -15,7 +15,7 @@
 // What can be installed without sudo is installed by catpad when the user
 // presses Install; nothing is installed without that.
 import { spawn } from "bun";
-import { mkdirSync } from "fs";
+import { existsSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { DATA } from "./paths";
@@ -32,7 +32,7 @@ export function extendPath() {
 extendPath();
 
 export interface Requirement {
-  id: "lean" | "tectonic" | "pdftocairo";
+  id: "lean" | "tectonic" | "pdftocairo" | "bwrap";
   name: string;
   why: string;
   ok: boolean;
@@ -74,6 +74,12 @@ export function requirements(): Requirement[] {
         ? b ? { auto: `${b} install poppler` } : { manual: `/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && brew install poppler` }
         : { manual: linuxInstall({ apt: "poppler-utils", dnf: "poppler-utils", pacman: "poppler", zypper: "poppler-tools" }) }),
     },
+    // On Linux, Lean runs inside bubblewrap, so `#eval` in a pad cannot reach your files or the network (server.ts).
+    ...(mac ? [] : [{
+      id: "bwrap" as const, name: "bubblewrap", why: "keeps Lean's #eval away from your files and the network",
+      ok: ["/usr/bin/bwrap", "/bin/bwrap"].some((p) => existsSync(p)),
+      manual: linuxInstall({ apt: "bubblewrap", dnf: "bubblewrap", pacman: "bubblewrap", zypper: "bubblewrap" }),
+    }]),
   ];
 }
 
