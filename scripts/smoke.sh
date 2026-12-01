@@ -17,6 +17,9 @@ data=$(mktemp -d)
 log=$(mktemp)
 export PORT=$port CATPAD_DATA="$data" CATPAD_UPDATE_CHECK=0 CATPAD_AUTO_SETUP=0 CATPAD_AGENT=none
 
+listening() { if command -v ss >/dev/null; then ss -ltnp 2>/dev/null; else lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; fi | head -30; }
+echo "--- listening before"; listening
+
 # Its own process group, so the app and everything it starts stop together, and nothing else.
 set -m
 case "$os" in
@@ -43,7 +46,8 @@ done
 page=$(curl -fsS "http://127.0.0.1:$port/" 2>/dev/null | grep -c "<title>catpad</title>" || true)
 
 echo "--- the app's output"
-tail -60 "$log"
+tail -150 "$log"
+echo "--- listening after"; listening
 echo "--- running"
 ps -eo pid,ppid,args | grep -iE "catpad|launcher|bun " | grep -v grep | cut -c1-200 || true
 if [ "$os" = linux ]; then
