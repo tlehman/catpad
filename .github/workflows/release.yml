@@ -10,6 +10,12 @@
 #   linux-x64     on ubuntu-24.04, with Chromium inside:
 #                 catpad-x86_64.AppImage. Electrobun's launcher asks for glibc 2.36 or newer:
 #                 Debian 12+, Ubuntu 23.04+, Fedora 37+, and the rest of that age.
+#   windows-x64   on windows-latest, with the system's WebView2 (Windows 10 and 11):
+#                 catpad-windows-x64-setup.zip, Electrobun's installer.
+#
+# Before anything is published, each platform also runs catpad's first-start
+# setup on a clean machine (scripts/setup-check.ts): it downloads Lean's
+# installer and the diagram tools the way the app does, and draws a diagram.
 #
 # What a release carries: the two downloads above, Electrobun's update files
 # (the bundle and the manifest each installed app reads, named by platform),
@@ -51,7 +57,10 @@ jobs:
         include:
           - { os: macos-latest, platform: macos-arm64 }
           - { os: ubuntu-24.04, platform: linux-x64 }
+          - { os: windows-latest, platform: windows-x64 }
     runs-on: ${{ matrix.os }}
+    # Windows is new: a Windows build that fails leaves it out of the release, and does not hold up macOS and Linux.
+    continue-on-error: ${{ matrix.platform == 'windows-x64' }}
     env:
       MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -120,10 +129,12 @@ jobs:
             echo "started  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo
           } > "$log"
-          ./node_modules/.bin/electrobun build --env=stable 2>&1 | tee -a "$log"
+          if [ "$RUNNER_OS" = Windows ]; then eb="node node_modules/electrobun/bin/electrobun.cjs"; else eb=./node_modules/.bin/electrobun; fi
+          $eb build --env=stable 2>&1 | tee -a "$log"
 
-      - name: What the build made (Linux, a run by hand)
-        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+      - name: What the build made (a run by hand)
+        if: runner.os != 'macOS' && github.event_name == 'workflow_dispatch'
+        shell: bash
         run: |
           find build -maxdepth 6 -not -path "*/cef/*" | head -200
           ls -la artifacts
@@ -136,7 +147,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y xvfb >/dev/null; fi
-          bash scripts/smoke.sh ${{ runner.os == 'Linux' && 'linux' || 'macos' }} 2>&1 | tee -a "build-${{ matrix.platform }}.log"
+          bash scripts/smoke.sh ${{ runner.os == 'Linux' && 'linux' || runner.os == 'Windows' && 'windows' || 'macos' }} 2>&1 | tee -a "build-${{ matrix.platform }}.log"
 
       - name: Downloads and checksums
         shell: bash
@@ -145,7 +156,17 @@ jobs:
           # The download people click gets a plain name; the update files keep Electrobun's.
           if [ -f artifacts/macos-arm64-catpad.dmg ]; then mv artifacts/macos-arm64-catpad.dmg artifacts/catpad-macos-arm64.dmg; fi
           # Electrobun's own Linux installer: the AppImage is the download instead.
-          rm -f artifacts/*-Setup.tar.gz
+          if [ "$RUNNER_OS" = Linux ]; then rm -f artifacts/*-Setup.tar.gz; fi
+          # Electrobun's Windows installer, under a plain name.
+          if [ "$RUNNER_OS" = Windows ]; then
+            for f in artifacts/*Setup*; do
+              [ -e "$f" ] || continue
+              case "$f" in
+                *.zip) mv "$f" artifacts/catpad-windows-x64-setup.zip ;;
+                *.exe) mv "$f" artifacts/catpad-windows-x64-setup.exe ;;
+              esac
+            done
+          fi
           {
             echo
             echo "finished $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -164,8 +185,32 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+  # catpad's first-start setup, on a clean machine of each platform: what a
+  # new user's app does before they can check any Lean or draw anything.
+  setup:
+    name: first-start setup ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Nothing of the runner's own (elan, tectonic, poppler) is used
+        shell: bash
+        run: |
+          echo "ELAN_HOME=$RUNNER_TEMP/elan" >> "$GITHUB_ENV"
+          echo "CATPAD_DATA=$RUNNER_TEMP/catpad-data" >> "$GITHUB_ENV"
+      - name: Set up, then check what was installed
+        shell: bash
+        run: bun scripts/setup-check.ts
+
   publish:
-    needs: build
+    needs: [build, setup]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -187,8 +232,11 @@ jobs:
             echo
             echo "- **macOS** (Apple silicon): [catpad-macos-arm64.dmg](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-macos-arm64.dmg). Open it and drag catpad to Applications."
             echo "- **Linux** (x86-64): [catpad-x86_64.AppImage](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-x86_64.AppImage). \`chmod +x catpad-x86_64.AppImage\` and run it."
+            if [ -e dist/catpad-windows-x64-setup.zip ]; then
+              echo "- **Windows** (x86-64, Windows 10 or 11): [catpad-windows-x64-setup.zip](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-windows-x64-setup.zip). Unzip it and run the installer inside. Windows may say it protected your PC: press More info, then Run anyway."
+            fi
             echo
-            echo "On its first start catpad checks for Lean, tectonic and poppler, and offers to install what is missing. The installed app updates itself from here."
+            echo "On its first start catpad downloads what it needs into its own folder: Lean, and the tools that draw the diagrams (tectonic and poppler). Then Lean's library, Mathlib, several GB, once. Nothing needs a terminal. The installed app updates itself from here."
             echo
             echo "### Build"
             echo

@@ -2224,8 +2224,10 @@ const connectAgent = (() => {
 //
 // What catpad needs on the machine (setup.ts on the server). When something is
 // missing, a bar says so above the pad, and "Set up…" lists each thing with
-// an Install button, or the command to run when it needs sudo. An install's
-// output comes back line by line.
+// an Install button, or the command to run when it needs sudo. The app
+// installs what is missing by itself on its first start; either way the
+// server says what it is installing (`busy`), and its output comes back line
+// by line to every page.
 
 const setup = (() => {
   const bar = $("#setup-bar"), dlg = $("#setup"), list = $("#setup-items"), logEl = $("#setup-log"), statusEl = $("#setup-status");
@@ -2233,9 +2235,10 @@ const setup = (() => {
   const status = (text, cls = "") => { statusEl.textContent = text; statusEl.className = cls; };
 
   function render() {
-    const missing = items.filter((it) => !it.ok);
+    const missing = items.filter((it) => !it.ok && !it.optional);
     bar.hidden = !missing.length;
-    $(".what", bar).textContent = missing.length ? `catpad needs ${missing.map((it) => it.name).join(", ")} on this computer.` : "";
+    const now = busy && items.find((it) => it.id === busy);
+    $(".what", bar).textContent = now ? `Setting up catpad: installing ${now.name}…` : missing.length ? `catpad needs ${missing.map((it) => it.name).join(", ")} on this computer.` : "";
     list.replaceChildren(...items.map((it) => {
       const row = el("div", "req" + (it.ok ? " ok" : ""));
       const text = el("div", "text");
@@ -2248,11 +2251,6 @@ const setup = (() => {
         b.disabled = !!busy;
         b.title = it.auto;
         b.onclick = () => {
-          busy = it.id;
-          logEl.hidden = false;
-          logEl.textContent = "";
-          status(`Installing ${it.name}…`);
-          render();
           send({ type: "setup-install", id: it.id });
         };
         row.append(b);
@@ -2262,7 +2260,7 @@ const setup = (() => {
         copy.type = "button";
         copy.onclick = async () => { try { await navigator.clipboard.writeText(it.manual); copy.textContent = "Copied"; } catch { getSelection()?.selectAllChildren(cmd); copy.textContent = "Selected"; } };
         const manual = el("div", "manual");
-        manual.append(el("span", "note", "Needs your password. In a terminal:"), cmd, copy);
+        manual.append(el("span", "note", it.optional ? "Optional, and it needs your password. In a terminal:" : "Needs your password. In a terminal:"), cmd, copy);
         text.append(manual);
         const again = el("button", null, "Check again");
         again.type = "button";
@@ -2280,10 +2278,13 @@ const setup = (() => {
   return {
     set(m) {
       items = m.items ?? [];
-      if (m.done && m.done === busy) {
-        busy = null;
-        status(m.error ?? `${items.find((it) => it.id === m.done)?.name ?? "It"} is installed.`, m.error ? "bad" : "good");
+      if (m.busy && m.busy !== busy) {
+        logEl.hidden = false;
+        logEl.textContent = "";
+        status(`Installing ${items.find((it) => it.id === m.busy)?.name ?? m.busy}…`);
       }
+      if ("busy" in m) busy = m.busy;
+      if (m.done) status(m.error ?? `${items.find((it) => it.id === m.done)?.name ?? "It"} is installed.`, m.error ? "bad" : "good");
       render();
       // The first time something is missing, the dialog opens by itself: the pad cannot work without it.
       if (!bar.hidden && !shown && !dlg.open) { shown = true; dlg.showModal(); }

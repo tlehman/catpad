@@ -1,7 +1,7 @@
 // catpad as a desktop app (Electrobun 2). `bun run app` runs it from this
 // checkout, `bun run build` packages it for this machine's platform, and the
-// release workflow (.github/workflows/release.yml) does that on macOS and
-// Linux for every tag.
+// release workflow (.github/workflows/release.yml) does that on macOS,
+// Linux and Windows for every tag.
 //
 // The main process (src/main/index.ts) runs server.ts and opens a window on
 // it, so the page is the same page run.sh serves. Everything the server reads
@@ -44,6 +44,10 @@ export default {
       codesign: signed,
       notarize,
       icons: "icon.iconset", // scripts/icon.ts draws it
+    },
+    win: {
+      // The system's WebView2 (in every Windows 10 and 11), so the download stays small.
+      icon: "assets/icon-512.png",
     },
     linux: {
       // Chromium (CEF) comes inside the app, so it runs on any distribution

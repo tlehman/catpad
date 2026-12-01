@@ -6,6 +6,7 @@
 #
 #   scripts/smoke.sh linux   the AppImage, under a virtual display
 #   scripts/smoke.sh macos   the built app bundle
+#   scripts/smoke.sh windows the built app's launcher (in Git Bash)
 #
 # Lean is not set up for this (CATPAD_AUTO_SETUP=0): what is checked is the app.
 set -euo pipefail
@@ -17,11 +18,11 @@ data=$(mktemp -d)
 log=$(mktemp)
 export PORT=$port CATPAD_DATA="$data" CATPAD_UPDATE_CHECK=0 CATPAD_AUTO_SETUP=0 CATPAD_AGENT=none
 
-listening() { { if command -v ss >/dev/null; then ss -ltnp; else lsof -nP -iTCP -sTCP:LISTEN; fi; } 2>/dev/null | head -30 || true; }
+listening() { { if command -v ss >/dev/null; then ss -ltnp; elif command -v lsof >/dev/null; then lsof -nP -iTCP -sTCP:LISTEN; else netstat -ano | grep LISTEN; fi; } 2>/dev/null | head -30 || true; }
 echo "--- listening before"; listening
 
 # Its own process group, so the app and everything it starts stop together, and nothing else.
-set -m
+[ "$os" = windows ] || set -m
 case "$os" in
   linux)
     # FUSE is not there on CI, so the AppImage unpacks itself and runs.
@@ -31,7 +32,12 @@ case "$os" in
     app=$(ls -d build/stable-macos-*/*.app | head -1)
     "$app/Contents/MacOS/launcher" >"$log" 2>&1 &
     ;;
-  *) echo "smoke: linux or macos" >&2; exit 2 ;;
+  windows)
+    launcher=$(find build -ipath "*stable-win*" -iname "launcher.exe" | head -1)
+    [ -n "$launcher" ] || { echo "smoke: no launcher.exe under build/" >&2; find build -maxdepth 5 >&2; exit 1; }
+    "$launcher" >"$log" 2>&1 &
+    ;;
+  *) echo "smoke: linux, macos or windows" >&2; exit 2 ;;
 esac
 pid=$!
 
@@ -50,14 +56,20 @@ tail -150 "$log"
 echo "--- starts of the app's code"; cat "$data/starts.log" 2>/dev/null || echo "(none)"
 echo "--- listening after"; listening
 echo "--- running"
-ps -eo pid,ppid,args | grep -iE "catpad|launcher|bun " | grep -v grep | cut -c1-200 || true
+{ ps -eo pid,ppid,args 2>/dev/null || tasklist; } | grep -iE "catpad|launcher|bun" | grep -v grep | cut -c1-200 || true
 if [ "$os" = linux ]; then
   echo "--- installed"
   ls -la "$HOME/.local/share/inc.functorial.catpad/stable/app" "$HOME/.local/share/inc.functorial.catpad/stable/app/bin" 2>&1 | head -30
   cat "$HOME/.local/share/applications/catpad.desktop" 2>/dev/null || true
 fi
 echo "---"
-kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+if [ "$os" = windows ]; then
+  # Windows programs are not in Git Bash's process groups: end the launcher's tree, and its bun.
+  taskkill //F //T //PID "$(cat /proc/$pid/winpid 2>/dev/null || echo 0)" >/dev/null 2>&1 || true
+  taskkill //F //IM launcher.exe >/dev/null 2>&1 || true
+else
+  kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+fi
 if [ -z "$ok" ]; then echo "smoke: the app did not answer on port $port" >&2; exit 1; fi
 echo "smoke: /api/status → $ok"
 echo "$ok" | grep -q "\"version\":\"$version\"" || { echo "smoke: expected version $version" >&2; exit 1; }

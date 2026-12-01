@@ -50,13 +50,14 @@ import { spawn, type Subprocess } from "bun";
 import { createHash } from "crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { basename, join } from "path";
+import { basename, delimiter, join } from "path";
+import { pathToFileURL } from "url";
 import { Agent, BACKENDS, probeAgents, readPrompt, readTemplate, settingsForPage, testChoice, TOOLS, TOOL_NAMES, type AgentChoice, type AgentEvent, type Selection, type ToolResult } from "./agent";
 import { applyOp, diagramHead, itemLine, resolveRequest, type Item, type Op, type Spec } from "./draw";
 import { History, type Check, type Kind } from "./history";
 import { DATA, IN_APP, ROOT, VERSION } from "./paths";
 // First, so the tools it installed (DATA/bin, ~/.elan/bin) are on PATH before Lean starts.
-import { install as installTool, requirements } from "./setup";
+import { install as installTool, installing, missing, requirements } from "./setup";
 import { claim } from "./lock";
 import { parseProject, Projects, serializeProject, type ProjectInfo } from "./projects";
 import { Updates } from "./update";
@@ -81,6 +82,10 @@ if (!IN_APP) {
 const DEBUG = !!process.env.CATPAD_DEBUG && process.env.CATPAD_DEBUG !== "0";
 const BWRAP = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+const WIN = process.platform === "win32";
+// Lean's own executable, and the PATH it runs with (its toolchain's bin, and the system's).
+const leanExe = (sysroot: string) => join(sysroot, "bin", WIN ? "lean.exe" : "lean");
+const leanPATH = (sysroot: string) => [join(sysroot, "bin"), WIN ? join(process.env.SystemRoot ?? "C:\\Windows", "System32") : "/usr/bin"].join(delimiter);
 const SANDBOX: "bwrap" | "sandbox-exec" | null =
   process.env.CATPAD_SANDBOX === "0" ? null
   : process.platform === "linux" && BWRAP ? "bwrap"
@@ -143,11 +148,12 @@ async function leanEnv(): Promise<LeanEnv> {
   // Without this check `lake env` would start cloning Mathlib, silently, for many minutes.
   if (!existsSync(join(LEAN_DIR, ".lake/packages/mathlib")))
     throw new Error(`Mathlib is not downloaded in ${LEAN_DIR}. Run: ${setup}`);
-  const p = spawn(["lake", "env", "sh", "-c", 'printf "%s\\n%s" "$LEAN_PATH" "$LEAN_SYSROOT"'], { cwd: LEAN_DIR, stdout: "pipe", stderr: "pipe" });
+  // Lake's environment, printed by this same bun, so it needs no shell (there is none on Windows).
+  const p = spawn(["lake", "env", process.execPath, "-e", 'process.stdout.write(process.env.LEAN_PATH + "\\n" + process.env.LEAN_SYSROOT)'], { cwd: LEAN_DIR, stdout: "pipe", stderr: "pipe", env: { ...process.env, BUN_BE_BUN: "1" } });
   const text = await new Response(p.stdout).text();
   if ((await p.exited) !== 0) throw new Error(`lake env failed in ${LEAN_DIR}: ${await new Response(p.stderr).text()}`);
   const [leanPath, sysroot] = text.split("\n");
-  if (!leanPath.split(":").some((d) => d && existsSync(join(d, "Mathlib.olean"))))
+  if (!leanPath.split(delimiter).some((d) => d && existsSync(join(d, "Mathlib.olean"))))
     throw new Error(`Mathlib is not built in ${LEAN_DIR} (no Mathlib.olean on its LEAN_PATH). Run: ${setup}`);
   const src = readFileSync(join(ROOT, "lean/Prelude.lean"), "utf8");
   const prelude = join(CACHE, "lean", sha(src + leanPath + sysroot));
@@ -156,7 +162,7 @@ async function leanEnv(): Promise<LeanEnv> {
     copyFileSync(join(ROOT, "lean/Prelude.lean"), join(prelude, "Diagram.lean"));
     const t = Date.now();
     console.log("lean: compiling the prelude (once per version of it)...");
-    const c = spawn([join(sysroot, "bin/lean"), "-o", "Diagram.olean.part", "-i", "Diagram.ilean", "Diagram.lean"], { cwd: prelude, env: { LEAN_PATH: leanPath, LEAN_SYSROOT: sysroot, PATH: `${sysroot}/bin:/usr/bin` }, stdout: "pipe", stderr: "pipe" });
+    const c = spawn([leanExe(sysroot), "-o", "Diagram.olean.part", "-i", "Diagram.ilean", "Diagram.lean"], { cwd: prelude, env: { ...(WIN ? process.env : {}), LEAN_PATH: leanPath, LEAN_SYSROOT: sysroot, PATH: leanPATH(sysroot) }, stdout: "pipe", stderr: "pipe" });
     const out = (await new Response(c.stdout).text()) + (await new Response(c.stderr).text());
     if ((await c.exited) !== 0) throw new Error("lean/Prelude.lean doesn't compile:\n" + out);
     await Bun.write(join(prelude, "Diagram.olean"), Bun.file(join(prelude, "Diagram.olean.part")));
@@ -254,8 +260,8 @@ class Lean {
 
   private async spawn() {
     const { leanPath, sysroot, prelude } = this.env;
-    const env = { LEAN_PATH: `${leanPath}:${prelude}`, LEAN_SYSROOT: sysroot, HOME: "/tmp", PATH: `${sysroot}/bin:/usr/bin` };
-    const lean = join(sysroot, "bin/lean");
+    const env = { LEAN_PATH: [leanPath, prelude].join(delimiter), LEAN_SYSROOT: sysroot, HOME: "/tmp", PATH: leanPATH(sysroot) };
+    const lean = leanExe(sysroot);
     // The buffer can run `#eval` with IO, so Lean runs sandboxed when it can.
     // On Linux, bubblewrap, as the Academy's does: no network, a read-only view
     // of /usr, the toolchain, the Lean project and the prelude, a throwaway
@@ -278,17 +284,18 @@ class Lean {
       ];
       procEnv = {};
     } else if (SANDBOX === "sandbox-exec") {
-      const readable = [sysroot, LEAN_DIR, prelude, ...leanPath.split(":").filter(Boolean)];
+      const readable = [sysroot, LEAN_DIR, prelude, ...leanPath.split(delimiter).filter(Boolean)];
       cmd = [SANDBOX_EXEC, "-p", seatbeltProfile(readable), lean, "--server"];
       procEnv = { ...env, HOME: real(tmpdir()) };
     } else {
       cmd = [lean, "--server"];
-      procEnv = { ...env, HOME: homedir() };
+      // Windows has no sandbox for Lean, and its programs want the rest of the environment (SystemRoot, TEMP).
+      procEnv = WIN ? { ...(process.env as Record<string, string>), ...env, HOME: homedir() } : { ...env, HOME: homedir() };
     }
     // Outside bubblewrap the document sits in a directory with no lakefile,
     // so the server takes its search path from LEAN_PATH.
     const cwd = SANDBOX === "bwrap" ? "/tmp" : prelude;
-    this.uri = `file://${cwd}/Catpad.lean`;
+    this.uri = SANDBOX === "bwrap" ? `file://${cwd}/Catpad.lean` : pathToFileURL(join(cwd, "Catpad.lean")).href;
     const proc = spawn(cmd, { cwd: prelude, env: procEnv, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
     this.proc = proc;
     this.doc.send("CLOSE");
@@ -647,7 +654,19 @@ process.on("exit", () => {
   agent.stop();
   lean.stop();
 });
-lean.start();
+// Installs one thing catpad needs (setup.ts), with its output line by line to
+// every page. With Lean there now, Lean starts; with the diagram tools there,
+// the pages check again and the diagrams draw.
+async function setupOne(id: string): Promise<string | null> {
+  broadcast({ type: "setup", items: requirements(), busy: id });
+  const err = await installTool(id, (line) => { console.log(`setup ${id}: ${line}`); broadcast({ type: "setup-log", id, line }); });
+  broadcast({ type: "setup", items: requirements(), done: id, error: err, busy: null });
+  if (!err && id === "lean" && !lean.ready) await lean.start();
+  if (!err) broadcast({ type: "status", ready: lean.ready, error: lean.error });
+  return err;
+}
+
+if (!missing().includes("lean")) lean.start();
 
 // One finished check of one version of the buffer.
 interface Checked {
@@ -1422,7 +1441,7 @@ Bun.serve({
       ws.send(JSON.stringify(projectNow()));
       ws.send(JSON.stringify(historyNow()));
       ws.send(JSON.stringify({ type: "update", ...updates.status() }));
-      ws.send(JSON.stringify({ type: "setup", items: requirements() }));
+      ws.send(JSON.stringify({ type: "setup", items: requirements(), busy: installing() }));
     },
     close(ws) {
       sockets.delete(ws);
@@ -1528,14 +1547,9 @@ Bun.serve({
         const r = !c ? { ok: false, text: "That is not an agent catpad knows." } : m.type === "agent-test" ? await testChoice(c) : await connectAgent(c);
         ws.send(JSON.stringify({ type: m.type, ...r }));
       } else if (m.type === "setup-check") {
-        ws.send(JSON.stringify({ type: "setup", items: requirements() }));
+        ws.send(JSON.stringify({ type: "setup", items: requirements(), busy: installing() }));
       } else if (m.type === "setup-install" && typeof m.id === "string") {
-        // The installer's output goes to the page that asked, line by line.
-        const err = await installTool(m.id, (line) => ws.send(JSON.stringify({ type: "setup-log", id: m.id, line })));
-        broadcast({ type: "setup", items: requirements(), done: m.id, error: err });
-        // With Lean there now, start it; with TeX or poppler there, the pages check again and the diagrams draw.
-        if (!err && m.id === "lean" && !lean.ready) await lean.start();
-        if (!err) broadcast({ type: "status", ready: lean.ready, error: lean.error });
+        await setupOne(m.id);
       } else if (m.type === "zoom" && ["in", "out", "reset"].includes(m.step)) {
         // The app's window zooms (src/main/index.ts). A browser zooms by itself.
         if ((ws.data as any)?.window === "app") host?.zoom?.(m.step);
@@ -1553,3 +1567,9 @@ Bun.serve({
 });
 
 console.log(`catpad ${VERSION}: http://127.0.0.1:${PORT}/   (project ${project.name}, data in ${DATA}, Lean from ${LEAN_DIR}, sandbox: ${SANDBOX ?? "none, NOT sandboxed"}, agent: ${agent.info.backend}${agent.info.backend !== "none" ? ` (${agent.info.label})` : ""}, MCP: http://127.0.0.1:${PORT}/mcp)`);
+
+// The app gets everything it is missing by itself on its first start, so
+// nobody has to open a terminal: Lean first (Mathlib follows it), then the
+// diagram tools. Run from source, the page offers each one instead.
+if (AUTO_SETUP && missing().length)
+  (async () => { for (const id of missing()) if (await setupOne(id)) break; })();
