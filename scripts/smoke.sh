@@ -47,6 +47,7 @@ page=$(curl -fsS "http://127.0.0.1:$port/" 2>/dev/null | grep -c "<title>catpad<
 
 echo "--- the app's output"
 tail -150 "$log"
+echo "--- starts of the app's code"; cat "$data/starts.log" 2>/dev/null || echo "(none)"
 echo "--- listening after"; listening
 echo "--- running"
 ps -eo pid,ppid,args | grep -iE "catpad|launcher|bun " | grep -v grep | cut -c1-200 || true

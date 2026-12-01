@@ -16,9 +16,21 @@
 // The server reads its environment when it is first imported, so it is
 // imported (dynamically) only after all of that is set.
 import { ApplicationMenu, BrowserWindow, PATHS, Updater, Utils } from "electrobun/main";
-import { existsSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
+import { isMainThread as firstThread, threadId as firstThreadId } from "worker_threads";
+
+// Every start of this code, one line in DATA/starts.log: which process, which
+// thread, when. It is what tells a second start apart from a restart.
+function noteStart(what: string) {
+  const data = process.env.CATPAD_DATA || (process.platform === "darwin" ? join(homedir(), "Library", "Application Support", "catpad") : join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "catpad"));
+  try {
+    mkdirSync(data, { recursive: true });
+    appendFileSync(join(data, "starts.log"), `${new Date().toISOString()} pid ${process.pid} ppid ${process.ppid} ${firstThread ? "main thread" : `worker ${firstThreadId}`} ${what} ${Bun.main}\n`);
+  } catch {}
+}
+noteStart("loaded");
 
 process.env.CATPAD_ROOT = resolve(PATHS.VIEWS_FOLDER, "..", "catpad");
 process.env.CATPAD_APP = "1";
@@ -121,6 +133,7 @@ if (!claimed.ok && claimed.here) {
   }
 }
 console.log(`catpad: pid ${process.pid}, ${isMainThread ? "main thread" : `worker ${threadId}`}, ${claimed.ok ? "runs the server" : "stands down"}`);
+noteStart(claimed.ok ? "runs the server" : `stands down (lock: pid ${claimed.pid})`);
 if (!claimed.ok) {
   if (!claimed.here) {
     await Utils.showMessageBox({
