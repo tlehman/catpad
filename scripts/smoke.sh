@@ -50,6 +50,14 @@ case "$os" in
     installer=$(find "$setup_dir" -iname "*Setup.exe" | head -1)
     [ -n "$installer" ] || { echo "smoke: no installer in $zip" >&2; find "$setup_dir" >&2; exit 1; }
     "$installer" >"$log" 2>&1 &
+    # The installer ends on a window that waits for a click. Once it has
+    # installed, it is closed, and catpad is started as its Start menu
+    # shortcut starts it.
+    for i in $(seq 1 120); do grep -q "Installation completed successfully" "$log" && break; sleep 1; done
+    taskkill //F //IM "$(basename "$installer")" >/dev/null 2>&1 || true
+    installed="$LOCALAPPDATA/inc.functorial.catpad/stable/app/bin/launcher.exe"
+    [ -f "$installed" ] || { echo "smoke: the installer put no launcher at $installed" >&2; cat "$log" >&2; exit 1; }
+    "$installed" >>"$log" 2>&1 &
     ;;
   *) echo "smoke: linux, macos or windows" >&2; exit 2 ;;
 esac
