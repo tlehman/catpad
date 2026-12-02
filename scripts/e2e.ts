@@ -64,7 +64,9 @@ const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: `http
 // answer comes. A machine that has never read these files can also take
 // longer over its first import of Mathlib than one check may: that is tried
 // again too, since the second reading is from memory.
-const TRIES = 5;
+const TRIES = 3;
+// How long one check may take on this machine (the server reads the same), and a minute.
+const PATIENCE = Number(process.env.LEAN_TIMEOUT_MS ?? 60000) + 60000;
 const result = await new Promise<string>((done) => {
   let seq = 0, checked = false, again: ReturnType<typeof setTimeout> | undefined;
   const finish = (why: string) => { clearTimeout(again); done(why); };
@@ -74,7 +76,7 @@ const result = await new Promise<string>((done) => {
     if (seq > 1) say(`asking Lean again (try ${seq} of ${TRIES}, ${secs()})`);
     ws.send(JSON.stringify({ type: "check", seq, code: CODE }));
     clearTimeout(again);
-    again = setTimeout(ask, 240000);
+    again = setTimeout(ask, PATIENCE);
   };
   ws.onerror = () => finish("the page's connection to the server failed");
   ws.onmessage = (ev) => {
