@@ -7,13 +7,22 @@
 // it, so the page is the same page run.sh serves. Everything the server reads
 // at run time is copied in under catpad/ in the app's resources.
 //
+// The kit (Lean, Mathlib and the diagram tools: kit.ts) is not part of this
+// build, so the bundle an installed app updates to stays small. It goes into
+// what people download: scripts/appimage.sh puts it in the AppImage, and on
+// macOS the disk image is a second build with CATPAD_BUNDLE_KIT set to the
+// kit's archive, which then sits in the app at catpad/kit/.
+//
 // Updates: release.baseUrl is where the app looks for
 // stable-<os>-<arch>-update.json and the bundles it names. GitHub serves the
 // newest release's assets at .../releases/latest/download/<file>, and the
 // release workflow uploads exactly those files, so the app always finds the
 // newest one.
 import type { ElectrobunConfig } from "electrobun";
+import { basename } from "path";
 import pkg from "./package.json";
+
+const kit = process.env.CATPAD_BUNDLE_KIT;
 
 // Signing and notarizing need an Apple Developer ID (and, to notarize, an App
 // Store Connect API key or an Apple ID). The release workflow sets these from
@@ -39,6 +48,8 @@ export default {
       "lean/Prelude.lean": "catpad/lean/Prelude.lean",
       "lean/lakefile.toml": "catpad/lean/lakefile.toml",
       "lean/lean-toolchain": "catpad/lean/lean-toolchain",
+      "lean/lake-manifest.json": "catpad/lean/lake-manifest.json",
+      ...(kit ? { [kit]: `catpad/kit/${basename(kit)}` } : {}),
     },
     mac: {
       codesign: signed,

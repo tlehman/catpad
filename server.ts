@@ -38,8 +38,8 @@
 // history hears of it. The states everything here can be in are named in
 // web/machine.js.
 //
-//   CATPAD_LEAN_DIR   a built Lake project with Mathlib (default ./lean, or
-//                     DATA/lean in the desktop app, which sets it up itself)
+//   CATPAD_LEAN_DIR   a built Lake project with Mathlib, to use instead of
+//                     the kit catpad comes with (setup.ts, kit.ts)
 //   CATPAD_SANDBOX=0  run Lean without a sandbox (bwrap on Linux, sandbox-exec on macOS)
 //   CATPAD_DATA       the projects and their histories (see paths.ts)
 //   CATPAD_DEBUG=1    log what the language server and the agent report
@@ -56,18 +56,19 @@ import { Agent, BACKENDS, probeAgents, readPrompt, readTemplate, settingsForPage
 import { applyOp, diagramHead, itemLine, resolveRequest, type Item, type Op, type Spec } from "./draw";
 import { History, type Check, type Kind } from "./history";
 import { DATA, IN_APP, ROOT, VERSION } from "./paths";
-// First, so the tools it installed (DATA/bin, ~/.elan/bin) are on PATH before Lean starts.
-import { install as installTool, installing, missing, requirements } from "./setup";
+import { drawTools, install as installTool, installing, leanSource, missing, requirements } from "./setup";
 import { claim } from "./lock";
 import { parseProject, Projects, serializeProject, type ProjectInfo } from "./projects";
 import { Updates } from "./update";
 import { diagramState, machine, stateOf, tallyText } from "./web/machine.js";
 
-const LEAN_DIR = process.env.CATPAD_LEAN_DIR || (IN_APP ? join(DATA, "lean") : join(ROOT, "lean"));
+// Where Lean and Mathlib are: the kit's folder, or a Lake project (setup.ts).
+const leanWhere = () => { const s = leanSource(); return !s ? null : "kit" in s ? s.kit.dir : s.project; };
 const PORT = Number(process.env.PORT ?? 8792);
 const CACHE = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "catpad");
-// Whether catpad fetches Mathlib itself when the Lean project has none. The
-// app does, since nobody runs run.sh for it.
+// Whether catpad sets itself up when something is missing: unpacks the kit,
+// and fetches Mathlib into a Lake project that has none. The app does, since
+// nobody runs run.sh for it.
 const AUTO_SETUP = process.env.CATPAD_AUTO_SETUP ? process.env.CATPAD_AUTO_SETUP !== "0" : IN_APP;
 
 // One server per data directory (lock.ts). The app's main process claims it
@@ -86,9 +87,26 @@ const WIN = process.platform === "win32";
 // Lean's own executable, and the PATH it runs with (its toolchain's bin, and the system's).
 const leanExe = (sysroot: string) => join(sysroot, "bin", WIN ? "lean.exe" : "lean");
 const leanPATH = (sysroot: string) => [join(sysroot, "bin"), WIN ? join(process.env.SystemRoot ?? "C:\\Windows", "System32") : "/usr/bin"].join(delimiter);
+// bubblewrap can be installed and still not able to make a sandbox: some
+// distributions keep user namespaces from programs they have no profile for.
+// Lean would then never start, so the sandbox is tried once, as it is used below.
+function bwrapWorks(): boolean {
+  if (!BWRAP) return false;
+  try {
+    const r = Bun.spawnSync([
+      BWRAP, "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+      ...["/lib", "/lib64", "/bin"].flatMap((d) => (existsSync(d) ? ["--symlink", `usr${d}`, d] : [])),
+      "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "/usr/bin/true",
+    ], { stdout: "ignore", stderr: "pipe" });
+    if (r.exitCode !== 0) console.error(`lean: bubblewrap is installed and cannot make a sandbox here (${r.stderr.toString().trim().split("\n")[0]}). Lean runs without one.`);
+    return r.exitCode === 0;
+  } catch {
+    return false;
+  }
+}
 const SANDBOX: "bwrap" | "sandbox-exec" | null =
   process.env.CATPAD_SANDBOX === "0" ? null
-  : process.platform === "linux" && BWRAP ? "bwrap"
+  : process.platform === "linux" && bwrapWorks() ? "bwrap"
   : process.platform === "darwin" && existsSync(SANDBOX_EXEC) ? "sandbox-exec"
   : null;
 const TIMEOUT_MS = Number(process.env.LEAN_TIMEOUT_MS ?? 60000); // how long one check may take
@@ -105,7 +123,8 @@ interface Msg { severity: string; text: string; line?: number; ch?: number; endL
 // the buffer's line n is the document's line n + 1.
 const HEADER = "import Mathlib import Diagram\n";
 
-interface LeanEnv { leanPath: string; sysroot: string; prelude: string }
+// `roots`: the directories Lean reads from, for the sandbox to let it.
+interface LeanEnv { leanPath: string; sysroot: string; prelude: string; roots: string[] }
 
 // What Lean is doing while it is neither ready nor failed, for the page to say.
 let leanNote: string | null = null;
@@ -113,7 +132,7 @@ let leanNote: string | null = null;
 // Fetches Mathlib into the Lean project: `lake update`, whose post-update hook
 // downloads Mathlib's prebuilt cache (several GB, once). A project directory
 // that does not exist yet is made from the lakefile and toolchain catpad ships.
-async function setupLean() {
+async function setupLean(LEAN_DIR: string) {
   mkdirSync(LEAN_DIR, { recursive: true });
   if (!existsSync(join(LEAN_DIR, "lakefile.lean")))
     for (const f of ["lakefile.toml", "lean-toolchain"]) if (!existsSync(join(LEAN_DIR, f))) copyFileSync(join(ROOT, "lean", f), join(LEAN_DIR, f));
@@ -136,12 +155,12 @@ async function setupLean() {
   if (code !== 0) throw new Error(`lake update failed in ${LEAN_DIR}:\n${tail.join("\n")}`);
 }
 
-// LEAN_PATH and the toolchain as Lake sets them for the project, plus
-// lean/Prelude.lean compiled to a module named Diagram (once per version of it).
-async function leanEnv(): Promise<LeanEnv> {
+// LEAN_PATH and the toolchain as Lake sets them for a Lake project.
+async function projectEnv(LEAN_DIR: string): Promise<{ leanPath: string; sysroot: string }> {
   const setup = `cd ${LEAN_DIR} && lake exe cache get && lake build`;
   const hasLakefile = () => ["lakefile.toml", "lakefile.lean"].some((f) => existsSync(join(LEAN_DIR, f)));
-  if (AUTO_SETUP && (!hasLakefile() || !existsSync(join(LEAN_DIR, ".lake/packages/mathlib")))) await setupLean();
+  if (!Bun.which("lake")) throw new Error(`There is no \`lake\` on PATH to run the Lean project ${LEAN_DIR}. Install elan, or unset CATPAD_LEAN_DIR to use the Lean catpad comes with.`);
+  if (AUTO_SETUP && (!hasLakefile() || !existsSync(join(LEAN_DIR, ".lake/packages/mathlib")))) await setupLean(LEAN_DIR);
   if (!existsSync(LEAN_DIR)) throw new Error(`The Lean project ${LEAN_DIR} does not exist. Set CATPAD_LEAN_DIR to a Lake project with Mathlib built.`);
   if (!hasLakefile())
     throw new Error(`${LEAN_DIR} has no lakefile, so it is not a Lake project. Set CATPAD_LEAN_DIR to a Lake project with Mathlib built.`);
@@ -155,6 +174,16 @@ async function leanEnv(): Promise<LeanEnv> {
   const [leanPath, sysroot] = text.split("\n");
   if (!leanPath.split(delimiter).some((d) => d && existsSync(join(d, "Mathlib.olean"))))
     throw new Error(`Mathlib is not built in ${LEAN_DIR} (no Mathlib.olean on its LEAN_PATH). Run: ${setup}`);
+  return { leanPath, sysroot };
+}
+
+// Lean and Mathlib, from the kit or from a Lake project (setup.ts), plus
+// lean/Prelude.lean compiled to a module named Diagram (once per version of it).
+async function leanEnv(): Promise<LeanEnv> {
+  const from = leanSource();
+  if (!from) throw new Error("Lean is not set up yet.");
+  const { leanPath, sysroot } = "kit" in from ? { leanPath: from.kit.leanPath.join(delimiter), sysroot: from.kit.sysroot } : await projectEnv(from.project);
+  const roots = "kit" in from ? [from.kit.dir] : [sysroot, from.project];
   const src = readFileSync(join(ROOT, "lean/Prelude.lean"), "utf8");
   const prelude = join(CACHE, "lean", sha(src + leanPath + sysroot));
   if (!existsSync(join(prelude, "Diagram.olean"))) {
@@ -168,7 +197,7 @@ async function leanEnv(): Promise<LeanEnv> {
     await Bun.write(join(prelude, "Diagram.olean"), Bun.file(join(prelude, "Diagram.olean.part")));
     console.log(`lean: compiled the prelude in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }
-  return { leanPath, sysroot, prelude };
+  return { leanPath, sysroot, prelude, roots };
 }
 
 const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
@@ -259,7 +288,7 @@ class Lean {
   }
 
   private async spawn() {
-    const { leanPath, sysroot, prelude } = this.env;
+    const { leanPath, sysroot, prelude, roots } = this.env;
     const env = { LEAN_PATH: [leanPath, prelude].join(delimiter), LEAN_SYSROOT: sysroot, HOME: "/tmp", PATH: leanPATH(sysroot) };
     const lean = leanExe(sysroot);
     // The buffer can run `#eval` with IO, so Lean runs sandboxed when it can.
@@ -277,14 +306,14 @@ class Lean {
         BWRAP!, "--unshare-all", "--die-with-parent", "--new-session",
         ...ro("/usr"),
         ...["/lib", "/lib64", "/bin"].flatMap((d) => (existsSync(d) ? ["--symlink", `usr${d}`, d] : [])),
-        ...ro(sysroot), ...ro(LEAN_DIR), ...ro(prelude), ...ro("/etc/localtime"),
+        ...roots.flatMap(ro), ...ro(prelude), ...ro("/etc/localtime"),
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp", "--clearenv",
         ...Object.entries(env).flatMap(([k, v]) => ["--setenv", k, v]),
         lean, "--server",
       ];
       procEnv = {};
     } else if (SANDBOX === "sandbox-exec") {
-      const readable = [sysroot, LEAN_DIR, prelude, ...leanPath.split(delimiter).filter(Boolean)];
+      const readable = [...roots, prelude, ...leanPath.split(delimiter).filter(Boolean)];
       cmd = [SANDBOX_EXEC, "-p", seatbeltProfile(readable), lean, "--server"];
       procEnv = { ...env, HOME: real(tmpdir()) };
     } else {
@@ -622,15 +651,27 @@ function render(src: string): Promise<Rendered> {
     const dir = join(CACHE, "tex", key);
     const out = join(dir, "d.tagged.svg");
     if (existsSync(out)) return { svg: readFileSync(out, "utf8") };
+    const tools = drawTools();
+    if (!tools) return { error: "The tools that draw diagrams are not set up yet." };
+    const env = { ...process.env, ...tools.env };
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "d.tex"), src);
-    const tex = spawn(["tectonic", "--reruns", "0", "--chatter", "minimal", "d.tex"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
-    const log = (await new Response(tex.stderr).text()) + (await new Response(tex.stdout).text());
-    if ((await tex.exited) !== 0) {
-      const lines = log.split("\n").filter((l) => /^error|^!|^l\.\d+/.test(l));
-      return { error: (lines.length ? lines : log.trim().split("\n").slice(-6)).join("\n") };
+    const run = async (...more: string[]) => {
+      const tex = spawn([tools.tectonic, "--reruns", "0", "--chatter", "minimal", ...more, "d.tex"], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+      const log = (await new Response(tex.stderr).text()) + (await new Response(tex.stdout).text());
+      return { ok: (await tex.exited) === 0, log };
+    };
+    // The kit carries the TeX files the diagrams use, so tectonic is told to
+    // look nowhere else: a diagram draws with no network, and at once. A label
+    // may still ask for a file the kit does not have (a font nobody used
+    // before); only then is tectonic let out to fetch it.
+    let tex = await run(...(tools.cached ? ["--only-cached"] : []));
+    if (!tex.ok && tools.cached && !/^! /m.test(tex.log)) tex = await run();
+    if (!tex.ok) {
+      const lines = tex.log.split("\n").filter((l) => /^error|^!|^l\.\d+/.test(l));
+      return { error: (lines.length ? lines : tex.log.trim().split("\n").slice(-6)).join("\n") };
     }
-    const cairo = spawn(["pdftocairo", "-svg", "d.pdf", "d.svg"], { cwd: dir, stdout: "ignore", stderr: "pipe" });
+    const cairo = spawn([tools.pdftocairo, "-svg", "d.pdf", "d.svg"], { cwd: dir, env, stdout: "ignore", stderr: "pipe" });
     if ((await cairo.exited) !== 0) return { error: await new Response(cairo.stderr).text() };
     const svg = tagSvg(readFileSync(join(dir, "d.svg"), "utf8"), key);
     writeFileSync(out, svg);
@@ -655,18 +696,23 @@ process.on("exit", () => {
   lean.stop();
 });
 // Installs one thing catpad needs (setup.ts), with its output line by line to
-// every page. With Lean there now, Lean starts; with the diagram tools there,
-// the pages check again and the diagrams draw.
+// every page, and its latest line where the page says what Lean is doing.
+// With the kit there, Lean starts, the pages check again, and the diagrams draw.
 async function setupOne(id: string): Promise<string | null> {
   broadcast({ type: "setup", items: requirements(), busy: id });
-  const err = await installTool(id, (line) => { console.log(`setup ${id}: ${line}`); broadcast({ type: "setup-log", id, line }); });
+  const err = await installTool(id, (line) => {
+    console.log(`setup ${id}: ${line}`);
+    leanNote = line.slice(0, 160);
+    broadcast({ type: "setup-log", id, line });
+  });
+  leanNote = null;
   broadcast({ type: "setup", items: requirements(), done: id, error: err, busy: null });
-  if (!err && id === "lean" && !lean.ready) await lean.start();
+  if (!err && id === "kit" && !lean.ready) await lean.start();
   if (!err) broadcast({ type: "status", ready: lean.ready, error: lean.error });
   return err;
 }
 
-if (!missing().includes("lean")) lean.start();
+if (leanSource()) lean.start();
 
 // One finished check of one version of the buffer.
 interface Checked {
@@ -1420,7 +1466,7 @@ Bun.serve({
       server.timeout(req, 0); // a tool call waits for Lean, which can take a minute
       return mcp(req);
     }
-    if (url.pathname === "/api/status") return Response.json({ ready: lean.ready, error: lean.error, note: leanNote, leanDir: LEAN_DIR, sandbox: SANDBOX, agent: agent.info, version: VERSION });
+    if (url.pathname === "/api/status") return Response.json({ ready: lean.ready, error: lean.error, note: leanNote, leanDir: leanWhere(), sandbox: SANDBOX, agent: agent.info, version: VERSION });
     const path = url.pathname === "/" ? "/web/index.html" : url.pathname.startsWith("/examples/") ? url.pathname : "/web" + url.pathname;
     if (path.includes("..")) return new Response("no", { status: 400 });
     const file = Bun.file(join(ROOT, path));
@@ -1566,10 +1612,10 @@ Bun.serve({
   },
 });
 
-console.log(`catpad ${VERSION}: http://127.0.0.1:${PORT}/   (project ${project.name}, data in ${DATA}, Lean from ${LEAN_DIR}, sandbox: ${SANDBOX ?? "none, NOT sandboxed"}, agent: ${agent.info.backend}${agent.info.backend !== "none" ? ` (${agent.info.label})` : ""}, MCP: http://127.0.0.1:${PORT}/mcp)`);
+console.log(`catpad ${VERSION}: http://127.0.0.1:${PORT}/   (project ${project.name}, data in ${DATA}, Lean from ${leanWhere() ?? "the kit, once it is unpacked"}, sandbox: ${SANDBOX ?? "none, NOT sandboxed"}, agent: ${agent.info.backend}${agent.info.backend !== "none" ? ` (${agent.info.label})` : ""}, MCP: http://127.0.0.1:${PORT}/mcp)`);
 
-// The app gets everything it is missing by itself on its first start, so
-// nobody has to open a terminal: Lean first (Mathlib follows it), then the
-// diagram tools. Run from source, the page offers each one instead.
+// The app sets itself up on its first start, so nobody has to open a
+// terminal: it unpacks the kit it came with (Lean, Mathlib and the diagram
+// tools). Run from source, the page offers that instead.
 if (AUTO_SETUP && missing().length)
   (async () => { for (const id of missing()) if (await setupOne(id)) break; })();

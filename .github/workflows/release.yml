@@ -13,16 +13,28 @@
 #   windows-x64   on windows-latest, with the system's WebView2 (Windows 10 and 11):
 #                 catpad-windows-x64-setup.zip, Electrobun's installer.
 #
-# Before anything is published, each platform also runs catpad's first-start
-# setup on a clean machine (scripts/setup-check.ts): it downloads Lean's
-# installer and the diagram tools the way the app does, and draws a diagram.
+# The kit. What catpad runs on (Lean, Mathlib, tectonic, poppler) is pinned in
+# kit.json and lean/lake-manifest.json, and built into one archive per
+# platform by scripts/kit.ts: the `kit` job. A kit is named by a hash of its
+# pins, so it is built once: later runs take it from the release kit-<id>, or
+# from the cache. The macOS disk image and the AppImage carry the kit inside,
+# so what people download needs nothing else, not even a network. Windows'
+# installer does not carry it yet: the app there fetches it from kit-<id>.
 #
-# What a release carries: the two downloads above, Electrobun's update files
-# (the bundle and the manifest each installed app reads, named by platform),
-# each platform's full build log, and SHA256SUMS. The installed apps look for
+# Before anything is published, each packaged app is started on a machine that
+# has nothing of catpad's (scripts/smoke.sh, scripts/e2e.ts), and has to set
+# itself up from its kit, check a theorem against Mathlib and draw a diagram.
+# On Linux that runs with the network taken away.
+#
+# What a release carries: the downloads above, Electrobun's update files
+# (the bundle and the manifest each installed app reads, named by platform;
+# they are the app without the kit, so an update stays small), each
+# platform's full build log, and SHA256SUMS. The installed apps look for
 # updates at releases/latest/download/, so a release is what they update to
 # as soon as it is published. A tag with a pre-release suffix (v0.3.0-rc.1) is
-# a pre-release, which is never "latest", so no app updates to it.
+# a pre-release, which is never "latest", so no app updates to it. The kit is
+# published beside it as the release kit-<id>, once per kit: it is where an
+# app that updated itself onto new pins gets its new kit.
 #
 # macOS signing, from the repository's secrets when they are there (Settings →
 # Secrets and variables → Actions). Without them the app is signed ad hoc
@@ -49,8 +61,88 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The kit for each platform (scripts/kit.ts): taken from where it was
+  # published or cached when this kit was built before, built otherwise. The
+  # build verifies what it made: it unpacks the archive the way the app does,
+  # imports Mathlib with it, compiles catpad's prelude and draws a diagram.
+  kit:
+    name: kit ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, platform: macos-arm64 }
+          - { os: ubuntu-24.04, platform: linux-x64 }
+          - { os: windows-latest, platform: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.platform == 'windows-x64' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: The pins agree
+        id: pins
+        shell: bash
+        run: |
+          bun scripts/kit.ts check
+          echo "id=$(bun scripts/kit.ts id)" >> "$GITHUB_OUTPUT"
+
+      - name: This kit, if a release has it
+        id: published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p kits
+          if gh release download "kit-${{ steps.pins.outputs.id }}" --dir kits --pattern "catpad-kit-${{ matrix.platform }}.tar.zst*" 2>/dev/null \
+            && [ -f "kits/catpad-kit-${{ matrix.platform }}.tar.zst.json" ]; then
+            echo "found=1" >> "$GITHUB_OUTPUT"
+          else
+            rm -f kits/catpad-kit-*
+          fi
+
+      - name: This kit, if the cache has it
+        if: steps.published.outputs.found != '1'
+        id: cached
+        uses: actions/cache@v4
+        with:
+          path: |
+            kits/catpad-kit-${{ matrix.platform }}.tar.zst
+            kits/catpad-kit-${{ matrix.platform }}.tar.zst.json
+          key: kit-${{ matrix.platform }}-${{ steps.pins.outputs.id }}
+
+      - name: Room on the disk (Linux)
+        if: runner.os == 'Linux' && steps.published.outputs.found != '1' && steps.cached.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the kit
+        if: steps.published.outputs.found != '1' && steps.cached.outputs.cache-hit != 'true'
+        shell: bash
+        run: bun scripts/kit.ts build --tidy
+
+      - name: Which kit
+        shell: bash
+        run: |
+          ls -l kits
+          cat "kits/catpad-kit-${{ matrix.platform }}.tar.zst.json"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kit-${{ matrix.platform }}
+          path: |
+            kits/catpad-kit-${{ matrix.platform }}.tar.zst
+            kits/catpad-kit-${{ matrix.platform }}.tar.zst.json
+          if-no-files-found: error
+          compression-level: 0
+
   build:
     name: build ${{ matrix.platform }}
+    needs: kit
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +208,21 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      - name: Room on the disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # Windows goes on without its kit when the kit's build failed: the
+      # installer does not carry it, and the test below then only starts the app.
+      - name: The kit
+        uses: actions/download-artifact@v5
+        continue-on-error: ${{ matrix.platform == 'windows-x64' }}
+        with:
+          name: kit-${{ matrix.platform }}
+          path: kits
+
       - name: Build
         shell: bash
         run: |
@@ -132,6 +239,17 @@ jobs:
           } > "$log"
           if [ "$RUNNER_OS" = Windows ]; then eb="node node_modules/electrobun/bin/electrobun.cjs"; else eb=./node_modules/.bin/electrobun; fi
           $eb build --env=stable 2>&1 | tee -a "$log"
+          if [ "$RUNNER_OS" = macOS ]; then
+            # That was the app an installed catpad updates to: its bundle and
+            # manifest are kept, and its disk image is not. The disk image
+            # people download is a second build, with the kit inside the app.
+            mkdir update && mv artifacts/* update/ && rm -f update/*.dmg
+            echo "--- the disk image, with the kit" | tee -a "$log"
+            CATPAD_BUNDLE_KIT=kits/catpad-kit-macos-arm64.tar.zst $eb build --env=stable 2>&1 | tee -a "$log"
+            find artifacts -type f ! -name "*.dmg" -delete
+            mv update/* artifacts/ && rmdir update
+            ls -l artifacts | tee -a "$log"
+          fi
 
       - name: What the build made (a run by hand)
         if: runner.os != 'macOS' && github.event_name == 'workflow_dispatch'
@@ -147,8 +265,9 @@ jobs:
       - name: Does it start
         shell: bash
         run: |
+          set -o pipefail
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y xvfb >/dev/null; fi
-          bash scripts/smoke.sh ${{ runner.os == 'Linux' && 'linux' || runner.os == 'Windows' && 'windows' || 'macos' }} 2>&1 | tee -a "build-${{ matrix.platform }}.log"
+          bash scripts/smoke.sh ${{ runner.os == 'Linux' && 'linux --offline' || runner.os == 'Windows' && 'windows' || 'macos' }} 2>&1 | tee -a "build-${{ matrix.platform }}.log"
 
       - name: Downloads and checksums
         shell: bash
@@ -182,36 +301,13 @@ jobs:
 
       - uses: actions/upload-artifact@v5
         with:
-          name: ${{ matrix.platform }}
+          name: app-${{ matrix.platform }}
           path: artifacts/*
           if-no-files-found: error
-
-  # catpad's first-start setup, on a clean machine of each platform: what a
-  # new user's app does before they can check any Lean or draw anything.
-  setup:
-    name: first-start setup ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
-      - name: Nothing of the runner's own (elan, tectonic, poppler) is used
-        shell: bash
-        run: |
-          echo "ELAN_HOME=$RUNNER_TEMP/elan" >> "$GITHUB_ENV"
-          echo "CATPAD_DATA=$RUNNER_TEMP/catpad-data" >> "$GITHUB_ENV"
-      - name: Set up, then check what was installed
-        shell: bash
-        run: bun scripts/setup-check.ts
+          compression-level: 0
 
   publish:
-    needs: [build, setup]
+    needs: [kit, build]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -219,8 +315,38 @@ jobs:
 
       - uses: actions/download-artifact@v5
         with:
+          pattern: app-*
           path: dist
           merge-multiple: true
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: kit-*
+          path: kits
+          merge-multiple: true
+
+      # The kit, published once under its own name. A kit that is there
+      # already is left as it is: the downloads of this release carry that
+      # very archive, since the kit job took it from there.
+      - name: Publish the kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' kits/*.json | head -1)
+          [ -n "$id" ] || { echo "::error::no kit to publish"; exit 1; }
+          {
+            echo "What catpad $GITHUB_REF_NAME runs on, as one archive per platform: Lean, Mathlib and the packages under it, compiled; tectonic with the TeX files the diagrams use; and poppler's pdftocairo. The versions are in \`kit.json\` and \`lean/lake-manifest.json\` at the commit this was built from, and in the \`kit.json\` inside each archive."
+            echo
+            echo "You do not need to download this: catpad's own downloads carry it. An installed catpad fetches it from here when an update moves it onto this kit."
+          } > kit-notes.md
+          if gh release view "kit-$id" >/dev/null 2>&1; then
+            have=$(gh release view "kit-$id" --json assets --jq '.assets[].name')
+            for f in kits/*; do
+              echo "$have" | grep -qx "$(basename "$f")" || gh release upload "kit-$id" "$f"
+            done
+          else
+            gh release create "kit-$id" kits/* --title "catpad kit $id" --notes-file kit-notes.md --target "$GITHUB_SHA" --latest=false
+          fi
 
       - name: Release notes
         run: |
@@ -232,12 +358,12 @@ jobs:
             echo "### Download"
             echo
             echo "- **macOS** (Apple silicon): [catpad-macos-arm64.dmg](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-macos-arm64.dmg). Open it and drag catpad to Applications."
-            echo "- **Linux** (x86-64): [catpad-x86_64.AppImage](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-x86_64.AppImage). \`chmod +x catpad-x86_64.AppImage\` and run it."
+            echo "- **Linux** (x86-64): [catpad-x86_64.AppImage](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-x86_64.AppImage). Make it executable (\`chmod +x catpad-x86_64.AppImage\`, or the file manager's Properties) and open it."
             if [ -e dist/catpad-windows-x64-setup.zip ]; then
               echo "- **Windows** (x86-64, Windows 10 or 11): [catpad-windows-x64-setup.zip](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/catpad-windows-x64-setup.zip). Unzip it and run the installer inside. Windows may say it protected your PC: press More info, then Run anyway."
             fi
             echo
-            echo "On its first start catpad downloads what it needs into its own folder: Lean, and the tools that draw the diagrams (tectonic and poppler). Then Lean's library, Mathlib, several GB, once. Nothing needs a terminal. The installed app updates itself from here."
+            echo "The macOS and Linux downloads come with everything catpad runs on, at the versions this release pins: Lean, Mathlib, and the tools that draw the diagrams (tectonic and poppler). \`kit.json\` in the repository says which. On its first start catpad unpacks them into its own folder (about 9 GB on disk, a minute or two), and needs nothing else: no Lean of yours, no terminal, no network. On Windows it downloads them on its first start instead. The installed app updates itself from here, and an update is small: it brings a new kit only when the pins change."
             echo
             echo "### Build"
             echo

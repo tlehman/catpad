@@ -125,7 +125,9 @@ export class Updates {
         if (r.error) throw new Error(r.error);
         this.latest = r.version;
         this.url = `https://github.com/${REPO}/releases/tag/v${r.version}`;
-        this.m.send(r.available ? "FOUND" : "CURRENT");
+        // Newer, and not only different: the app in the disk image carries the
+        // kit and the update bundle does not, so the two are never the same build.
+        this.m.send(r.available && compareSemver(r.version, VERSION) > 0 ? "FOUND" : "CURRENT");
         return;
       }
       const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
