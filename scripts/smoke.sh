@@ -27,6 +27,9 @@ port=8799
 data=$(mktemp -d)
 log=$(mktemp)
 export PORT=$port CATPAD_DATA="$data" CATPAD_UPDATE_CHECK=0 CATPAD_AGENT=none
+# A runner's disk is slow, and the first import of Mathlib reads 2 GB that
+# were written a minute ago: one check gets three minutes here instead of one.
+export LEAN_TIMEOUT_MS="${LEAN_TIMEOUT_MS:-180000}"
 unset CATPAD_LEAN_DIR CATPAD_KIT_DIR CATPAD_AUTO_SETUP
 echo "--- network"; curl -fsS -m 5 -o /dev/null https://github.com 2>/dev/null && echo "there is one" || echo "none"
 

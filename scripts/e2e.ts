@@ -58,25 +58,47 @@ diagram "The integers of a natural number"
 
 // The server takes this socket from its own page only, so the test says it is that page.
 const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: `http://127.0.0.1:${port}` } } as any);
+// The server has one document, and whichever page sent the last buffer gets
+// Lean's answer. The app's own window is such a page, and it sends its buffer
+// when Lean comes up, so this one waits a moment, and asks again when no
+// answer comes. A machine that has never read these files can also take
+// longer over its first import of Mathlib than one check may: that is tried
+// again too, since the second reading is from memory.
+const TRIES = 5;
 const result = await new Promise<string>((done) => {
-  const timer = setTimeout(() => done("no answer from Lean within 10 minutes"), 600000);
-  let checked = false;
-  ws.onerror = () => done("the page's connection to the server failed");
+  let seq = 0, checked = false, again: ReturnType<typeof setTimeout> | undefined;
+  const finish = (why: string) => { clearTimeout(again); done(why); };
+  const ask = () => {
+    if (seq >= TRIES) return finish(`no answer from Lean in ${TRIES} tries`);
+    seq++;
+    if (seq > 1) say(`asking Lean again (try ${seq} of ${TRIES}, ${secs()})`);
+    ws.send(JSON.stringify({ type: "check", seq, code: CODE }));
+    clearTimeout(again);
+    again = setTimeout(ask, 240000);
+  };
+  ws.onerror = () => finish("the page's connection to the server failed");
   ws.onmessage = (ev) => {
     const m = JSON.parse(String(ev.data));
-    if (m.type === "hello") ws.send(JSON.stringify({ type: "check", seq: 1, code: CODE }));
-    else if (m.type === "lean" && m.seq === 1) {
+    if (m.type === "hello") again = setTimeout(ask, 5000);
+    else if (m.type === "lean" && m.seq === seq && !checked) {
       const errors = (m.messages ?? []).filter((x: any) => x.severity === "error");
-      if (m.failed || errors.length) { clearTimeout(timer); return done(`Lean rejected the test buffer: ${errors.map((e: any) => e.text).join("; ") || "the check failed"}`); }
-      if (m.diagrams?.length !== 1) { clearTimeout(timer); return done(`expected one diagram, and Lean found ${m.diagrams?.length}`); }
+      if (m.failed || errors.length) {
+        const why = errors.map((e: any) => e.text).join("; ") || "the check failed";
+        if (!m.failed || seq >= TRIES) return finish(`Lean rejected the test buffer: ${why}`);
+        say(`Lean did not finish: ${why}`);
+        clearTimeout(again);
+        again = setTimeout(ask, 20000);
+        return;
+      }
+      if (m.diagrams?.length !== 1) return finish(`expected one diagram, and Lean found ${m.diagrams?.length}`);
       checked = true;
+      clearTimeout(again);
+      again = setTimeout(() => finish("the diagram did not arrive within 5 minutes"), 300000);
       say(`Lean checked the buffer against Mathlib in ${m.ms} ms (${secs()})`);
-    } else if (m.type === "svg" && m.seq === 1) {
-      clearTimeout(timer);
-      if (!checked) return done("a diagram arrived before Lean's answer");
-      if (m.error || !String(m.svg).includes("<svg")) return done(`the diagram did not draw: ${m.error ?? "no SVG"}`);
+    } else if (m.type === "svg" && m.seq === seq && checked) {
+      if (m.error || !String(m.svg).includes("<svg")) return finish(`the diagram did not draw: ${m.error ?? "no SVG"}`);
       say(`the diagram drew: ${String(m.svg).length} bytes of SVG (${secs()})`);
-      done("");
+      finish("");
     }
   };
 });
