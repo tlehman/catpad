@@ -49,7 +49,7 @@ case "$(uname -s)-$(uname -m)" in
     cache="${XDG_CACHE_HOME:-$HOME/.cache}"
     mkdir -p "$cache"
     tmp=$(mktemp -d "$cache/catpad-install.XXXXXX")
-    say "downloading the newest release (about 1.3 GB: Lean, Mathlib, the diagram tools and Chromium come with it)"
+    say "downloading the newest release (about 900 MB: Lean, Mathlib, the diagram tools and Chromium come with it)"
     curl -fL --progress-bar -o "$tmp/catpad.AppImage" "$base/catpad-x86_64.AppImage"
     chmod +x "$tmp/catpad.AppImage"
     # Unpacked here rather than mounted, so it needs no FUSE. Its AppRun installs
