@@ -44,11 +44,17 @@ case "$(uname -s)-$(uname -m)" in
     fi
     app="${XDG_DATA_HOME:-$HOME/.local/share}/inc.functorial.catpad/stable/app"
     bin="$HOME/.local/bin"
-    say "downloading the newest release (about 230 MB: Chromium comes with it)"
+    # The download is large and /tmp is often memory, so it goes on the disk.
+    rm -rf "$tmp"
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+    mkdir -p "$cache"
+    tmp=$(mktemp -d "$cache/catpad-install.XXXXXX")
+    say "downloading the newest release (about 900 MB: Lean, Mathlib, the diagram tools and Chromium come with it)"
     curl -fL --progress-bar -o "$tmp/catpad.AppImage" "$base/catpad-x86_64.AppImage"
     chmod +x "$tmp/catpad.AppImage"
     # Unpacked here rather than mounted, so it needs no FUSE. Its AppRun installs
-    # the app where it updates itself, with an entry in the applications menu.
+    # the app where it updates itself, with an entry in the applications menu,
+    # and puts Lean and Mathlib where the app unpacks them on its first start.
     (cd "$tmp" && ./catpad.AppImage --appimage-extract >/dev/null && ./squashfs-root/AppRun --install)
     mkdir -p "$bin"
     ln -sf "$app/bin/launcher" "$bin/catpad"

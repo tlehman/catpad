@@ -6,7 +6,8 @@
 // What the app adds to the server:
 //
 //   - a PATH a Finder- or desktop-launched app does not have: the login
-//     shell's, so lake, tectonic, pdftocairo and claude are found
+//     shell's, so claude and the other agents are found (Lean and the diagram
+//     tools need no PATH: they come with the app, as the kit)
 //   - DATA/config.env, read like run.sh reads .env (CATPAD_LEAN_DIR, the agent)
 //   - a free port, so a source checkout running on 8792 does not get in the way
 //   - the Updater (update.ts takes it as globalThis.catpadUpdater)

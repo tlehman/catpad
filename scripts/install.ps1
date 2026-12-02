@@ -26,7 +26,7 @@ try {
   Write-Host 'catpad: installing'
   Start-Process -FilePath $setup.FullName -WorkingDirectory $setup.DirectoryName -Wait
   Write-Host 'catpad: installed. It opens by itself; next time, start it from the Start menu.'
-  Write-Host 'catpad: on its first start it downloads Lean and its diagram tools, then Mathlib (several GB, once).'
+  Write-Host 'catpad: on its first start it downloads Lean, Mathlib and its diagram tools as one archive (about 1 GB, once).'
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

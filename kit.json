@@ -1,0 +1,39 @@
+{
+  "about": "What catpad runs on, pinned. scripts/kit.ts builds these into one archive per platform (the kit), and the app carries it. Change a version here, run `bun scripts/kit.ts check`, and the next release ships a new kit. See the README: The kit.",
+  "format": 1,
+  "lean": {
+    "version": "4.35.0",
+    "source": "https://github.com/leanprover/lean4/releases/download/v4.35.0",
+    "archives": {
+      "linux-x64": { "file": "lean-4.35.0-linux.tar.zst", "sha256": "7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d" },
+      "macos-arm64": { "file": "lean-4.35.0-darwin_aarch64.tar.zst", "sha256": "c0c6f34f35ba1dcc5c4a5fd106fefab9eb5e8469712624dd2c868d51b63177c2" },
+      "windows-x64": { "file": "lean-4.35.0-windows.tar.zst", "sha256": "893fde3f52b48c647e3edcf33844cbb61f8ef70fcd88e0536bfc83f29844081e" }
+    }
+  },
+  "mathlib": {
+    "rev": "v4.35.0",
+    "commit": "56a005855ea17e0b0958f73ec801ae140b0a1679"
+  },
+  "tectonic": {
+    "version": "0.17.0",
+    "source": "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.17.0",
+    "archives": {
+      "linux-x64": { "file": "tectonic-0.17.0-x86_64-unknown-linux-musl.tar.gz", "sha256": "8533d07f9ccbd7a65824b9e0459041bca34af1eb33daba48f59215593753a3b7" },
+      "macos-arm64": { "file": "tectonic-0.17.0-aarch64-apple-darwin.tar.gz", "sha256": "a3f1cac7c5678f01661a92212f58480ae3b0634115d880dbc59e2953ded45667" },
+      "windows-x64": { "file": "tectonic-0.17.0-x86_64-pc-windows-msvc.zip", "sha256": "f61ce51f0b0ade1015b7de7ef368541c5424e9756ecbd0d7af97d6d48030845f" }
+    }
+  },
+  "poppler": {
+    "version": "26.11.0",
+    "channel": "conda-forge"
+  },
+  "micromamba": {
+    "version": "2.10.0-0",
+    "source": "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0",
+    "archives": {
+      "linux-x64": { "file": "micromamba-linux-64", "sha256": "701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd" },
+      "macos-arm64": { "file": "micromamba-osx-arm64", "sha256": "c547639f5caf742236641c362746abb4a3505774753ecd08fe341643670c4c01" },
+      "windows-x64": { "file": "micromamba-win-64.exe", "sha256": "f8b4284bd4eb1134122eaf93b3ea6c7be567e596de5829e1a6f478e34e41974a" }
+    }
+  }
+}

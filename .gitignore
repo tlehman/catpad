@@ -9,3 +9,4 @@ catpad.db*
 .cottontail-tmp/
 build/
 artifacts/
+kits/
