@@ -1,8 +1,6 @@
 // One catpad server per data directory. Two would write the same project
 // files and fight over the same port, so the first one claims DATA/server.lock
-// and the others stand down: a second `run.sh`, the installed app while a
-// development build runs on the same projects, or a second copy of the app's
-// code started by its launcher.
+// and the others stand down: a second `run.sh` on the same projects.
 //
 // The lock names the process that holds it. A lock whose process is gone is
 // stale and is taken over. A lock held by this same process means another

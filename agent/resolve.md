@@ -89,6 +89,7 @@ Each item is in one state, shown in brackets in `<items>`. Lean decides it.
 
 - `hole`: drawn with no `:= term`. Find the term it stands for and bind it. For an object that is usually settled by its arrows: `<what-the-arrows-say>` lists what each bound arrow that touches it has at that end. For an arrow, it is a map between the two things it joins, which may already exist in the buffer or in Mathlib, or which you may have to define above the diagram. For a `comm`, it is a proof that the cell around it commutes, stated with the same terms the arrows around it are bound to.
 - `open`: bound, and nothing contradicts it, but something at one of its ends is not bound yet, so Lean could not finish the check. It needs no edit of its own. It becomes `ok` or `mismatch` when its ends are bound. Treat its ends as evidence for what those holes must be.
+- `loose`: bound, and it fits, but what the picture says with it is not proved. For an arrow, its `≫` comes from a `CategoryStruct` with no `Category` instance, and Lean could not prove the laws the reason names: supply the instance above the diagram, with real proofs of those laws, or, if a law is false, say that the structure is not a category and leave the arrow. For a `comm`, the proof is not an equation between two paths of the drawn arrows: bind a theorem stated with the same terms the arrows are bound to, composed along the two paths around the cell.
 - `MISMATCH`: the term elaborates and does not fit where it is drawn. The reason says which end, what the term has there, and what the drawing has there. One of three things is true, and you have to work out which: the term is the wrong map (bind another, or compose with one that is missing), the object at that end is bound to the wrong thing, or the user drew the arrow between the wrong two objects. The first two are yours to fix. The third is theirs: say so, and leave the line as it is.
 - `ERROR`: the term does not elaborate, or the line names an object or arrow that is not in the diagram. Fix the term, or define what it refers to.
 - `ok`: bound and it fits. Leave it alone.
@@ -97,7 +98,7 @@ When you write the solution, bind objects before the arrows that end at them, ar
 
 ## What you may change
 
-- The `:= term` of an item that is `hole`, `MISMATCH` or `ERROR`: add it, or replace it.
+- The `:= term` of an item that is `hole`, `loose`, `MISMATCH` or `ERROR`: add it, or replace it.
 - The Lean above the diagram: add the definitions, `variable`s, instances and theorems the terms need. Put them directly above the diagram, or in the section it is in.
 - `tex r"..."` on an item you bind, when the pretty-printed term would be a long label and the item has no label yet.
 

@@ -324,11 +324,11 @@ export function summarizeResult(text: string): string {
 
 // A request the server fills in and sends on the user's behalf: agent/<name>.md,
 // with {{placeholders}}. Read each time, so editing the file changes the next request.
-export function readTemplate(name: string): string {
+export function readTemplate(name: string, fallback?: string): string {
   try {
     return readFileSync(join(ROOT, "agent", `${name}.md`), "utf8");
   } catch {
-    return "The diagram \"{{title}}\" (lines {{from}}-{{to}}) has items that do not check yet:\n{{items}}\n\nMake them check by editing the Lean and the terms they are bound to. Keep every item, its name and its position.";
+    return fallback ?? "The diagram \"{{title}}\" (lines {{from}}-{{to}}) has items that do not check yet:\n{{items}}\n\nMake them check by editing the Lean and the terms they are bound to. Keep every item, its name and its position.";
   }
 }
 

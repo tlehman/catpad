@@ -29,6 +29,7 @@ export interface Item {
   term?: string; type?: string; tex?: string | null;
   bend?: number; swap?: boolean; dashed?: boolean;
   how?: string; dom?: string; cod?: string; srcFit?: string; tgtFit?: string;
+  lhs?: number[]; rhs?: number[]; // a commuting cell: the items of the two paths it is an equation between
   range?: Range | null; item?: Range; at?: Range | null; decl?: Range | null;
   const?: string | null; doc?: string | null;
 }

@@ -1,6 +1,17 @@
 # Changelog
 
-Every release of catpad, newest first. `scripts/release.ts` writes an entry when it cuts one; the release workflow attaches each platform's full build log and the files' SHA-256 sums to the GitHub release.
+Every release of catpad, newest first.
+
+## v0.3.0 (2026-12-05)
+
+catpad now runs from source on macOS and Linux, and there are no packaged builds.
+
+- Removed: the Electrobun desktop app, the macOS disk image, the Linux AppImage, the Windows installer, the one-line installers, signing, the kit (bundled Lean, Mathlib and diagram tools) and the self-updater. The Linux AppImage needed WebKitGTK and ayatana-appindicator from the system, though it said it needed nothing. That is gone with it.
+- Install: clone the repository and run `bun run start`. `run.sh` checks for bun, tectonic, poppler, elan and bubblewrap, and says how to install what is missing. Update with `git pull`.
+- "Set up…" in the page lists what is missing, with the command that installs each.
+- Learn: the agent builds a lesson with exercises for you to solve, and tutors you through Lean's errors (`agent/learn.md`).
+- The command menu (⌘K, Ctrl+K), and math in comments typed in place.
+- Diagrams: a `loose` item state, for a bound item whose equation Lean has not proved.
 
 ## v0.2.1 (2026-12-01)
 

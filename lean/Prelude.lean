@@ -12,9 +12,13 @@ the explorer checks is elaborated on top of this.
     cell F G := η                         -- a 2-cell between two named arrows
     comm at (0.5, 0.5) := f_natural
 
-Every item is drawn, and every item is in one of five states:
+Every item is drawn, and every item is in one of six states:
 
   ok        bound to a term, and the term fits where it is drawn
+  loose     bound, and it fits, but Lean has not enforced what the picture
+            says with it: an arrow whose composition is not known to obey the category laws,
+            a commuting cell whose proof is not an equation between two
+            paths of arrows drawn here (a warning)
   hole      drawn, with no `:= term` yet (a warning)
   open      bound, and nothing contradicts it, but something it attaches to
             is not bound yet, so the fit is not decided
@@ -28,8 +32,18 @@ function, a bundled map (anything with a `FunLike` instance), a morphism or an
 isomorphism in a category, a functor or an equivalence of categories.
 `cell F G := η` checks the same one level up, against the terms bound to the
 arrows `F` and `G`: a natural transformation, a natural isomorphism, a
-2-morphism, or an equation. `comm` binds a proof, and its statement is what
-the cell means.
+2-morphism, or an equation.
+
+An arrow `X ⟶ Y` is `ok` only when its composition obeys the category laws. A
+`Category` (or a `Bicategory`) carries them. With a bare `CategoryStruct`, `≫`
+is there and nothing says it is associative or unital, so Lean tries to prove
+`id_comp`, `comp_id` and `assoc` by itself: if it can, the arrow is `ok`, and
+if it cannot, the arrow is `loose` and says which laws are missing.
+
+`comm` binds a proof. It is `ok` when the proof concludes in an equation whose
+two sides are composites of arrows drawn in this diagram, along two paths with
+the same start and the same end. A proof of anything else is `loose`, and a
+proof that the two sides differ is a `mismatch`.
 
 An item that fails does not stop the diagram: its error is logged where it is,
 and the rest is elaborated and drawn around it.
@@ -178,11 +192,158 @@ private def side (found : Expr) (drawn? : Option Expr) : MetaM String := do
   | none => return "open"
   | some x => return if ← isDefEq found x then "ok" else "bad"
 
+/-- The category laws, and how Lean tries each of them by itself. -/
+private def lawNames : Array String := #["id_comp", "comp_id", "assoc"]
+
+/-- Tries to prove the three category laws for the composition `s` on `V`, and
+says which it could not. They are stated as `Category.mk` asks for them.
+Nothing is kept of the attempt: no proof, no message. -/
+private def unprovedLaws (V s : Expr) : TermElabM (Array String) := do
+  let mut ty ← inferType (← mkAppOptM ``CategoryTheory.Category.mk #[V, some s])
+  -- First as a category theorist would, then with the structure's own
+  -- definitions in view: an arrow `f : X ⟶ Y` shown as what it is underneath.
+  let tac ← `(tactic| (intros; first
+    | aesop_cat
+    | (dsimp [CategoryTheory.CategoryStruct.comp, CategoryTheory.CategoryStruct.id, Quiver.Hom] at * <;>
+        first | rfl | (simp; done) | (simp [mul_assoc, add_assoc]; done) | ring | omega | grind)
+    | (unfold_projs; first | rfl | (simp; done) | omega | ring | grind)))
+  let mut failed := #[]
+  for name in lawNames do
+    let .forallE _ d b _ := ty | break
+    ty := b
+    let saved ← Term.saveState
+    let ok ← tryCatchRuntimeEx
+      (withCurrHeartbeats <| withTheReader Core.Context (fun c => { c with maxHeartbeats := 40000 * 1000 }) do
+        let m ← mkFreshExprMVar d.cleanupAnnotations
+        let seen := (← getThe Core.State).messages.toList.length
+        let left ← Tactic.run m.mvarId! (Tactic.withoutRecover (Tactic.evalTactic tac))
+        let errors := ((← getThe Core.State).messages.toList.drop seen).any (·.severity matches .error)
+        pure (left.isEmpty && !errors && !(← instantiateMVars m).hasSorry))
+      (fun _ => pure false)
+    saved.restore
+    unless ok do failed := failed.push name
+  return failed
+
+/-- Where the composition of `f`'s `⟶` comes from. `none` when there is nothing
+to prove: a `Category` or a `Bicategory`, which carry their laws, or a bare
+quiver, which has no composition to be wrong about. With a `CategoryStruct`
+alone, the type and the structure: the laws are still to be proved. -/
+private def lawless? (f : Expr) : MetaM (Option (Expr × Expr)) := do
+  let t ← whnfR (← instantiateMVars (← inferType f))
+  unless t.isAppOfArity ``Quiver.Hom 4 do return none
+  let V := t.getArg! 0
+  let inst := t.getArg! 1
+  -- The structure this very arrow composes by, read off its `⟶`: the type may carry several.
+  let u ← mkFreshLevelMVar
+  let v ← mkFreshLevelMVar
+  let s ← mkFreshExprMVar (mkApp (mkConst ``CategoryTheory.CategoryStruct [v, u]) V)
+  let composes ← try isDefEq inst (mkApp2 (mkConst ``CategoryTheory.CategoryStruct.toQuiver [v, u]) V s) catch _ => pure false
+  unless composes do return none
+  let s ← instantiateMVars s
+  if s.isMVar then return none
+  let from? (cls : Name) (levels : Nat) (toStruct : Name) : MetaM Bool := do
+    if (← whnfR s).isAppOf toStruct then return true
+    try
+      let ls ← (List.range levels).mapM fun _ => mkFreshLevelMVar
+      let some c ← synthInstance? (mkApp (mkConst cls ls) V) | return false
+      isDefEq s (← mkAppOptM toStruct #[V, some c])
+    catch _ => return false
+  if ← from? ``CategoryTheory.Category 2 ``CategoryTheory.Category.toCategoryStruct then return none
+  if ← from? ``CategoryTheory.Bicategory 3 ``CategoryTheory.Bicategory.toCategoryStruct then return none
+  return some (V, s)
+
+/-- A drawn arrow that a commuting cell can run along: its item, its two ends, its term. -/
+structure Arrow where
+  k : Nat
+  src : Name
+  tgt : Name
+  term : Expr
+
+/-- The drawn arrows that `f` is, each with the way it is travelled. An arrow
+bound to an isomorphism is travelled forwards as its `hom`, backwards as its
+`inv`. Nothing is assigned: a term can be several arrows of the picture. -/
+private def steps (arrows : Array Arrow) (f : Expr) (asWritten := false) : MetaM (Array (Nat × Name × Name)) := do
+  let same (reducible : Bool) (t : Expr) : MetaM Bool := do
+    let saved ← Meta.saveState
+    let ok ← try (if reducible then withReducibleAndInstances (isDefEq f t) else isDefEq f t) catch _ => pure false
+    saved.restore
+    return ok
+  let find (reducible : Bool) : MetaM (Array (Nat × Name × Name)) := do
+    let mut found := #[]
+    for a in arrows do
+      let mut forms : Array (Expr × Name × Name) := #[(a.term, a.src, a.tgt)]
+      if (← whnfR (← inferType a.term)).isAppOfArity ``CategoryTheory.Iso 4 then
+        forms := forms.push (← mkAppM ``CategoryTheory.Iso.hom #[a.term], a.src, a.tgt)
+        forms := forms.push (← mkAppM ``CategoryTheory.Iso.inv #[a.term], a.tgt, a.src)
+      for (t, s, d) in forms do
+        if ← same reducible t then found := found.push (a.k, s, d)
+    return found
+  -- The same maps as written first. Only if none is, the same after unfolding.
+  let found ← find true
+  if found.isEmpty && !asWritten then find false else return found
+
+/-- A map without the coercions around it: `e.toMonoidHom` and `⇑e` are the arrow `e`. -/
+private partial def bare (e : Expr) : MetaM Expr := do
+  let e := e.consumeMData
+  let some c := e.getAppFn.constName? | return e
+  if e.getAppNumArgs == 0 then return e
+  let projection := match c with
+    | .str _ n => n.startsWith "to" && ((n.drop 2).front?.any Char.isUpper)
+    | _ => false
+  if projection || (← Meta.getCoeFnInfo? c).isSome then bare e.appArg! else return e
+
+/-- The arrows a composite is made of, in the order they are travelled. An
+identity is no step, and a composite that is drawn as one arrow is one step.
+Categories compose with `≫`, functors with `⋙`, and bundled maps each with
+their own `comp`, which like `∘` names the second map first. -/
+private partial def factors (arrows : Array Arrow) (e : Expr) : MetaM (Array Expr) := do
+  let e := (← instantiateMVars e).consumeMData
+  let forwards := e.isAppOfArity ``CategoryTheory.CategoryStruct.comp 7 || e.isAppOfArity ``CategoryTheory.Functor.comp 8
+  let backwards := !forwards && e.getAppNumArgs ≥ 2 && (match e.getAppFn.constName? with | some (.str _ "comp") => true | _ => false)
+  if (forwards || backwards) && !(← steps arrows e true).isEmpty then return #[e]
+  if forwards then return (← factors arrows e.appFn!.appArg!) ++ (← factors arrows e.appArg!)
+  if backwards then return (← factors arrows e.appArg!) ++ (← factors arrows e.appFn!.appArg!)
+  if e.isAppOfArity ``CategoryTheory.CategoryStruct.id 3 || e.isAppOfArity ``id 1
+      || e.isAppOfArity ``CategoryTheory.Functor.id 2 then
+    return #[]
+  if (← steps arrows e true).isEmpty then
+    let b ← bare e
+    if b != e then return ← factors arrows b
+  return #[e]
+
+/-- The two paths of drawn arrows an equation `l = r` is between, as items:
+both sides walk along arrows of the diagram, from the same object to the same
+object. A side that is only a hypothesis of the proof (any arrow `h` such
+that ...) is no path of its own, and the other side has to be one. -/
+private def trace (objs : Array Name) (arrows : Array Arrow) (l r : Expr) : MetaM (Option (Array Nat × Array Nat)) := do
+  -- `none` for a side that can be any arrow, or every walk it can be.
+  let side (e : Expr) : MetaM (Option (Array (Name × Name × Array Nat))) := do
+    let fs ← factors arrows e
+    if fs.size == 1 && fs[0]!.getAppFn.isMVar then return none
+    let mut ws : Array (Name × Name × Array Nat) := objs.map fun o => (o, o, #[])
+    for f in fs do
+      let c ← steps arrows f
+      ws := ws.flatMap fun (s, d, ks) => c.filterMap fun (k, s', d') => if s' == d then some (s, d', ks.push k) else none
+    return some ws
+  match ← side l, ← side r with
+  | none, none => return none
+  | none, some b => return b[0]?.map fun (_, _, ks) => (#[], ks)
+  | some a, none => return a[0]?.map fun (_, _, ks) => (ks, #[])
+  | some a, some b =>
+    for (s, d, ks) in a do
+      for (s', d', ks') in b do
+        if s == s' && d == d' && !(ks.isEmpty && ks'.isEmpty) then return some (ks, ks')
+    return none
+
 @[command_elab diagramCmd] def elabDiagram : CommandElab := fun stx => runTermElabM fun _ => do
   let title := stx[1].isStrLit?.getD ""
   -- The names an arrow can end at, and the names a 2-cell can: each with its term, once it has one that elaborates.
   let mut objs : Array (Name × Option Expr) := #[]
   let mut homs : Array (Name × Option Expr) := #[]
+  -- Every arrow a commuting cell can run along.
+  let mut arrows : Array Arrow := #[]
+  -- Each composition without a `Category`, and the laws Lean could not prove of it: tried once.
+  let tried ← IO.mkRef (#[] : Array (Expr × Array String))
   let mut out : Array Json := #[]
   for item in stx[2].getArgs do
     let k := item.getKind
@@ -258,7 +419,7 @@ private def side (found : Expr) (drawn? : Option Expr) : MetaM String := do
             | none =>
               let ty ← instantiateMVars (← inferType e)
               logErrorAt t m!"can't read a source and target off{indentExpr ty}"
-              return (e, (← describe e).mergeObj (json% { state: "error", why: $(s!"can't read a source and target off its type, {← pp ty}") }))
+              return (e, (← describe e).mergeObj (json% { state: "error", why: $(s!"can't read a source and target off its type, {← pp ty}") }), "error")
             | some (d, c, how) =>
               let sa ← side d ea?
               let sb ← side c eb?
@@ -272,18 +433,39 @@ private def side (found : Expr) (drawn? : Option Expr) : MetaM String := do
               if sb == "bad" then
                 why := why.push s!"it ends at {← pp c}, but {b.getId} is {← pp eb?.get!}"
                 msg := msg ++ m!"\nit ends at{indentExpr c}\nbut {b.getId} is{indentExpr eb?.get!}"
-              let state := if sa == "bad" || sb == "bad" then "mismatch" else if sa == "open" || sb == "open" then "open" else "ok"
+              let mut state := if sa == "bad" || sb == "bad" then "mismatch" else if sa == "open" || sb == "open" then "open" else "ok"
+              let mut how := how
               if state == "mismatch" then logErrorAt t msg
               if state == "open" then
                 if sa == "open" then why := why.push s!"{a.getId} is not bound yet: this starts at {← pp d}"
                 if sb == "open" then why := why.push s!"{b.getId} is not bound yet: this ends at {← pp c}"
+              -- It fits. Whether composing it means anything is the laws' to say.
+              if state == "ok" then
+                if let some (V, s) ← lawless? e then
+                  let failed ← match (← tried.get).find? (·.1 == s) with
+                    | some (_, failed) => pure failed
+                    | none => do
+                      let failed ← unprovedLaws V s
+                      tried.modify (·.push (s, failed))
+                      pure failed
+                  if failed.isEmpty then
+                    how := s!"{how}, laws proved by Lean"
+                  else
+                    let which := ", ".intercalate failed.toList
+                    let all := failed.size == lawNames.size
+                    state := "loose"
+                    how := "arrow, laws unproved"
+                    why := why.push s!"{← pp V} has a composition and no Category instance, and Lean could not prove {if all then "any of its laws" else which} by itself, so it is not known to be a category"
+                    logWarningAt t m!"this {if cell then "2-cell" else "arrow"} composes by a bare CategoryStruct on{indentExpr V}\nand Lean could not prove {which} for it by itself. Give it a Category instance with the proofs, or it is not known to be a category"
               let whyJ : Json := if why.isEmpty then Json.null else Json.str ("; ".intercalate why.toList)
               return (e, (← describe e).mergeObj (json% {
                 state: $(state), why: $(whyJ), how: $(how),
-                dom: $(← pp d), cod: $(← pp c), srcFit: $(sa), tgtFit: $(sb) }))
+                dom: $(← pp d), cod: $(← pp c), srcFit: $(sa), tgtFit: $(sb) }), state)
           match r with
-          | .ok (e, d) =>
+          | .ok (e, d, st) =>
             e? := some e
+            if !cell && st != "mismatch" && st != "error" then
+              arrows := arrows.push { k := out.size, src := a.getId, tgt := b.getId, term := e }
             j' := (j.mergeObj d).setObjVal! "range" (← rangeJson t)
           | .error why =>
             j' := (j.mergeObj (json% { state: "error", why: $(why) })).setObjVal! "range" (← rangeJson t)
@@ -303,10 +485,26 @@ private def side (found : Expr) (drawn? : Option Expr) : MetaM String := do
         let j := j.setObjVal! "range" (← rangeJson t)
         let r ← bound t fun e => do
           let ty ← instantiateMVars (← inferType e)
-          let isProof ← isProp ty
-          unless isProof do logErrorAt t "a commuting cell is bound to a proof, and this is not one"
-          return (← describe e).mergeObj (if isProof then json% { state: "ok", why: null }
-            else json% { state: "mismatch", why: "a commuting cell is bound to a proof, and this is not one" })
+          let d ← describe e
+          unless ← isProp ty do
+            logErrorAt t "a commuting cell is bound to a proof, and this is not one"
+            return d.mergeObj (json% { state: "mismatch", why: "a commuting cell is bound to a proof, and this is not one" })
+          -- What it concludes, whatever it assumes on the way.
+          let (_, _, raw) ← forallMetaTelescope ty
+          let body ← whnfR raw
+          let differ (p : Expr) : Bool := p.ne?.isSome || (p.not?.bind (·.eq?)).isSome
+          if differ raw || differ body then
+            let why := "a commuting cell says two paths are equal, and this proves two things are different"
+            logErrorAt t m!"{why}:{indentExpr ty}"
+            return d.mergeObj (json% { state: "mismatch", why: $(why) })
+          let loose (why : String) : TermElabM Json := do
+            logWarningAt t m!"{why}:{indentExpr ty}"
+            return d.mergeObj (json% { state: "loose", why: $(why) })
+          let some (_, l, r) := body.eq?
+            | loose "this is a proof, and not of an equation, so Lean has not checked that anything here commutes"
+          match ← trace (objs.map (·.1)) arrows l r with
+          | some (ls, rs) => return d.mergeObj (json% { state: "ok", why: null, lhs: $(ls), rhs: $(rs) })
+          | none => loose "this is an equation, and its two sides are not two paths along the arrows drawn here, so Lean has not checked that it is about them"
         match r with
         | .ok d => out := out.push (j.mergeObj d)
         | .error why => out := out.push (j.mergeObj (json% { state: "error", why: $(why) }))

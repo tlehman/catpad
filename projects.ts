@@ -1,7 +1,7 @@
 // catpad's projects. A project is one pad: its name, its notes and its Lean
 // buffer, plus the history of how they got there.
 //
-// On disk, under DATA/projects/<id>/:
+// On disk, under PROJECTS/<id>/ (paths.ts: ~/catpad unless told otherwise):
 //
 //   project.catpad   the project file: what the pad is now (see ProjectFile)
 //   history.db       its commits (history.ts)
@@ -13,8 +13,8 @@
 // The history stays behind: it is the project's working memory, not its
 // content.
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
-import { join } from "path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
 
 export const FORMAT = "catpad-project";
 export const FORMAT_VERSION = 1;
@@ -49,15 +49,37 @@ function writeAtomic(path: string, text: string) {
 }
 
 export class Projects {
-  private dir: string;
   private statePath: string;
 
-  constructor(private data: string) {
-    this.dir = join(data, "projects");
+  // `data` is where catpad keeps its own files, `dir` where the projects are.
+  constructor(private data: string, private dir = join(data, "projects")) {
     this.statePath = join(data, "state.json");
+    this.moveIn(join(data, "projects"));
     mkdirSync(this.dir, { recursive: true });
   }
 
+  // The projects used to be in DATA/projects. They move to where they are
+  // kept now, once: only while nothing is there yet, so nothing is ever
+  // written over. If the move fails they stay where they were, and so does
+  // catpad.
+  private moveIn(old: string) {
+    if (old === this.dir || !existsSync(old) || !readdirSync(old).length) return;
+    if (existsSync(this.dir) && readdirSync(this.dir).length) {
+      console.error(`projects: ${old} still holds projects from an older catpad, and ${this.dir} has projects too. Using ${this.dir}; move the old ones in by hand if you want them.`);
+      return;
+    }
+    try {
+      mkdirSync(dirname(this.dir), { recursive: true });
+      try { rmSync(this.dir, { recursive: true, force: true }); renameSync(old, this.dir); }
+      catch { cpSync(old, this.dir, { recursive: true }); rmSync(old, { recursive: true, force: true }); } // another volume
+      console.log(`projects: moved from ${old} to ${this.dir}`);
+    } catch (e: any) {
+      console.error(`projects: could not move ${old} to ${this.dir} (${e?.message ?? e}). Staying in ${old}.`);
+      this.dir = old;
+    }
+  }
+
+  get where() { return this.dir; }
   private path(id: string) { return join(this.dir, id); }
   private file(id: string) { return join(this.path(id), "project.catpad"); }
   dbPath(id: string) { return join(this.path(id), "history.db"); }

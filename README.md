@@ -21,47 +21,20 @@ On the diagrams, each part is bound to a Lean term:
 - Click an object, an arrow or a ⟳, and its definition lights up in the code.
 - Put the cursor on a definition, and everything drawn from it lights up in the diagrams.
 - Edit the code, and Lean checks it and TeX draws the diagrams again.
-- Math in a comment, written `$inline$` or `$$display$$`, is typeset in place. Put the caret in it to see and edit its source.
+- ⌘K, or Ctrl+K, opens the command menu: everything catpad can be told to do in one list, with a field to narrow it down. The agent is there (AI Agent… chooses what runs it), the projects, the view, and the editor's options: word wrap, line numbers, typeset math in comments, and the messages at the end of lines. The options are kept from one visit to the next.
+- Math in a comment, written `$inline$` or `$$display$$`, is typeset in place, and the line closes up around it. Put the caret on its line to see and edit its source.
 - Draw in a diagram, and the lines of its `diagram` block are written in the code. See "Drawing".
 
 ## Install
 
-catpad is a desktop app for macOS (Apple silicon), Linux (x86-64) and Windows (x86-64). On macOS and Linux, one line installs the newest release:
+catpad runs from this repository on macOS and Linux. `bun run start` starts it, and you open it in your browser:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install.sh | sh
+git clone https://github.com/tlehman/catpad && cd catpad
+bun run start      # http://127.0.0.1:8792/   (PORT changes it)
 ```
 
-On Windows, the same in PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/tlehman/catpad/main/scripts/install.ps1 | iex
-```
-
-On macOS this puts catpad in Applications and opens it. On Windows it runs the installer, which puts catpad in your Start menu, needs no administrator, and opens it ([scripts/install.ps1](scripts/install.ps1 "the Windows installer script")). On Linux it unpacks the AppImage into `~/.local/share/catpad`, so it needs no FUSE, and adds catpad to your applications menu and to `~/.local/bin`. The script is [scripts/install.sh](scripts/install.sh "the installer"), short enough to read before you run it. Run it again to reinstall. After that the app updates itself.
-
-The download comes with everything catpad runs on: Lean, Mathlib already compiled, and the tools that draw the diagrams (tectonic, the TeX files it reads, and poppler). The first time catpad starts, it unpacks them into its own folder and shows its progress. That takes a minute or two and about 9 GB of disk. It needs no network, no password and no terminal, and a Lean you already have is neither used nor touched. After that, catpad starts at once. Which versions it comes with, and how they get there, is under "The kit".
-
-On Windows the installer does not carry them yet, so the first start downloads them instead: one archive of about 1 GB.
-
-### Or download it
-
-Each [release](https://github.com/tlehman/catpad/releases/latest "the newest release") has:
-
-- `catpad-macos-arm64.dmg`: open it and drag catpad to Applications. The app is not signed with an Apple Developer ID yet, so the first time it is blocked: open System Settings → Privacy & Security, and press Open Anyway next to catpad. The one-line installer above does not ask, because the files it downloads are not quarantined.
-- `catpad-x86_64.AppImage`: make it executable (`chmod +x catpad-x86_64.AppImage`, or Properties in the file manager), then open it. It carries its own Chromium, Lean, Mathlib and diagram tools, so it needs nothing from the distribution but glibc 2.36 or newer (Debian 12, Ubuntu 23.04, Fedora 37 and later) and FUSE 2 (`libfuse2`, or `libfuse2t64` on Ubuntu 24.04). Without FUSE, run it with `--appimage-extract-and-run`, or use the installer.
-
-- `catpad-windows-x64-setup.zip` (Windows 10 or 11): unzip it and run the installer inside. The installer is not signed yet, so Windows SmartScreen may say it protected your PC: press More info, then Run anyway. catpad then lives in your Start menu.
-
-Each release also has the full build log for each platform and `SHA256SUMS`.
-
-## Run it from source
-
-```sh
-./run.sh        # http://127.0.0.1:8792/   (PORT changes it)
-```
-
-This is the way on an Intel Mac, on an older Linux, and for working on catpad. Run from source, catpad uses the tools on your `PATH` rather than the kit. It needs:
+`bun run start` is `./run.sh`. It needs:
 
 - bun
 - tectonic
@@ -71,7 +44,9 @@ This is the way on an Intel Mac, on an older Linux, and for working on catpad. R
 - A sandbox for Lean: bubblewrap on Linux, `sandbox-exec` on macOS (built in)
 - An agent backend, if you want the agent (see "The agent")
 
-`run.sh` checks for each tool and prints how to install what is missing.
+`run.sh` checks for each tool and prints how to install what is missing. The page says so too: "Set up…" lists what is missing, with the command for each.
+
+To update, `git pull` and start it again.
 
 ### macOS (Homebrew)
 
@@ -79,7 +54,7 @@ This is the way on an Intel Mac, on an older Linux, and for working on catpad. R
 brew install bun tectonic poppler elan-init
 ```
 
-Then `./run.sh`. The first run sets up Lean and Mathlib.
+Then `bun run start`. The first run sets up Lean and Mathlib.
 
 ### Linux (Debian/Ubuntu)
 
@@ -90,66 +65,26 @@ curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 curl --proto '=https' --tlsv1.2 -fsSL https://drop-sh.fullyjustified.net | sh
 ```
 
-The last line is tectonic's documented installer. It drops a `tectonic` binary in the current directory, so move it onto your `PATH`. Your distribution may also package it. Open a new shell afterwards so bun and elan are on your `PATH`.
+The last line is tectonic's documented installer. It drops a `tectonic` binary in the current directory, so move it onto your `PATH`. Your distribution may also package it. Open a new shell afterwards so bun and elan are on your `PATH`. On Fedora use `dnf install poppler-utils bubblewrap`, and on Arch `pacman -S poppler bubblewrap`.
 
 ### Nix, on either OS
 
 ```sh
 nix develop
-./run.sh
+bun run start
 ```
 
 `flake.nix` provides bun, tectonic, poppler-utils and elan, plus bubblewrap on Linux. It supports aarch64-darwin, x86_64-darwin, x86_64-linux and aarch64-linux.
 
-## The kit
-
-catpad needs two things that are not catpad: Lean with Mathlib, which check the Lean, and TeX with poppler, which draw the diagrams. The app does not ask the machine for either. They come with it as **the kit**: one archive per platform, built from pinned versions, and carried inside the download.
-
-**The pins are two files.**
-
-- [`kit.json`](kit.json "the pins"): Lean (its release archive for each platform, with a SHA-256), Mathlib (a tag, and the commit the tag names), tectonic (pinned the same way as Lean), poppler (its version on conda-forge), and the micromamba that fetches poppler when the kit is built
-- [`lean/lake-manifest.json`](lean/lake-manifest.json "Lake's lock file"): every Lean package under Mathlib (Batteries, Aesop, Qq and the rest), each at a commit
-
-`lean/lean-toolchain` and `lean/lakefile.toml` say the same thing as `kit.json`, for Lake to read. `bun scripts/kit.ts check` fails when any of them disagrees, and the release workflow runs it first.
-
-A kit is named by a hash of its pins, so the same pins are the same kit, and changing one makes a new kit.
-
-```sh
-bun scripts/kit.ts check    # the pins agree with each other
-bun scripts/kit.ts id       # this kit's id
-bun scripts/kit.ts build    # kits/catpad-kit-<platform>.tar.zst, built and verified
-```
-
-**What is in it.** About 1 GB to download and 9 GB unpacked:
-
-- `toolchain/`: Lean and Lake as their release ships them, without the C compiler. catpad checks Lean. It builds no programs
-- `lib/`: Mathlib and its packages, compiled. These are most of the 9 GB, and they travel packed by `leantar`, Lean's own packer for compiled files, which gets them to a quarter of what zstd does
-- `draw/`: tectonic's static binary, and poppler's `pdftocairo` with exactly the libraries it loads
-- `tex/`: the TeX files and fonts a diagram can use, so tectonic fetches nothing when it draws
-- `kit.json`: the manifest, which says what all of the above are
-
-There is no [elan](https://github.com/leanprover/elan "elan, Lean's toolchain manager") in it. elan's job is to choose a Lean and download it, and here both are decided when the kit is built.
-
-**How the kit is built.** `scripts/kit.ts build` downloads the Lean release and checks its SHA-256, runs `lake exe cache get` in a copy of `lean/` (Lake clones each package at its locked commit, and Mathlib's cache tool fetches them compiled), downloads tectonic and poppler, draws one document that uses every font and arrow a diagram can, and packs the result. Then it verifies what it made: it unpacks the archive the way the app does, compares every compiled file with what went in, and has that copy import Mathlib, prove a few things, compile `lean/Prelude.lean` and draw a diagram, with nothing of the build machine's on `PATH`. A kit that cannot do that is never an archive.
-
-**How the app gets it.** The kit is unpacked once into `kit/<id>/` in the data directory, and Lean and the diagram tools run from there. The archive comes from the first of these that has it:
-
-1. `CATPAD_KIT_ARCHIVE`, a file you name
-2. the app itself: the macOS disk image's app has it in its resources
-3. `kit/<id>.tar.zst` in the data directory, where the AppImage puts it before it starts the app
-4. the GitHub release `kit-<id>`, downloaded and checked against its SHA-256
-
-The fourth is how an installed catpad moves to a new kit. Updates of the app are small because they do not carry the kit, so an update that changes the pins fetches the new kit once and removes the old one. It is also how Windows gets its first.
-
-**To move to a newer Lean and Mathlib**, change the versions and checksums in `kit.json`, the same versions in `lean/lean-toolchain` and `lean/lakefile.toml`, and run `lake update` in `lean/` to lock the packages again. `bun scripts/kit.ts check` says whether the four agree, and `bun scripts/kit.ts build` whether catpad's prelude still compiles on them. The next release builds the new kit on each platform and ships it.
-
 ## The Lean project
 
-`CATPAD_LEAN_DIR` points catpad at a Lake project with Mathlib, to use with the `lake` on your `PATH` instead of the kit. Run from source by `run.sh`, the default is this repo's `lean/` directory, which has a `lakefile.toml` (package `catpad`, requiring Mathlib `v4.35.0`), a `lean-toolchain` for `leanprover/lean4:v4.35.0`, and the `lake-manifest.json` that locks the packages. `lean/Prelude.lean` lives there too. The server compiles it separately, so it is not a Lake target.
+`CATPAD_LEAN_DIR` points catpad at a Lake project with Mathlib, run with the `lake` on your `PATH`. The default is this repo's `lean/` directory, which has a `lakefile.toml` (package `catpad`, requiring Mathlib `v4.35.0`), a `lean-toolchain` for `leanprover/lean4:v4.35.0`, and the `lake-manifest.json` that locks the packages. `lean/Prelude.lean` lives there too. The server compiles it separately, so it is not a Lake target.
 
 On the first run, `run.sh` sees that `$CATPAD_LEAN_DIR/.lake/packages/mathlib` is missing and runs `lake update` there. Mathlib's post-update hook downloads its prebuilt cache. That is several GB, so expect it to take a while. It happens once, and it prints what it is doing.
 
-If you already have a built Mathlib project on the same Lean version, set `CATPAD_LEAN_DIR` to it and skip the download. In the app, set it in `config.env` in the data directory.
+If you already have a built Mathlib project on the same Lean version, set `CATPAD_LEAN_DIR` to it and skip the download.
+
+**To move to a newer Lean and Mathlib**, change the version in `lean/lean-toolchain` and `lean/lakefile.toml`, and run `lake update` in `lean/` to lock the packages again.
 
 ## The agent
 
@@ -157,7 +92,7 @@ The agent reads the notes, edits the Lean buffer, reads Lean's errors, and fixes
 
 ### Connect your agent
 
-**You pick what runs the agent, and catpad does the wiring.** Open AI → Connect Your Agent (the menu bar in the macOS app, the AI menu in the page everywhere else, or "Connect…" above the conversation). catpad looks at the machine first: which of Claude Code and Codex are installed and signed in, and which local model servers answer on their usual ports. Each choice says whether it is ready, and if it is not, the command that makes it so, with a button that copies it.
+**You pick what runs the agent, and catpad does the wiring.** Open AI → Connect Your Agent (the AI menu in the page, or "Connect…" above the conversation). catpad looks at the machine first: which of Claude Code and Codex are installed and signed in, and which local model servers answer on their usual ports. Each choice says whether it is ready, and if it is not, the command that makes it so, with a button that copies it.
 
 - Claude Code: Anthropic's agent, run headless with your Claude account. It gets catpad's tools and nothing else: no shell, no file access, none of your own settings, hooks or MCP servers.
 - Codex: OpenAI's agent, run headless (`codex exec`) with your ChatGPT account or OpenAI key. It reaches catpad's tools through the same MCP endpoint, approved in advance, and runs without your own Codex configuration. Codex always has a shell. catpad runs it read-only in an empty directory, so it can read files and cannot change them.
@@ -202,18 +137,17 @@ claude mcp add --transport http catpad http://127.0.0.1:8792/mcp
 All optional. `.env.example` lists them with their defaults, and `run.sh` loads `.env` if it exists.
 
 - `PORT`: the port, default 8792
-- `CATPAD_LEAN_DIR`: a Lake project with Mathlib to use instead of the kit. `run.sh` sets it to `./lean`
-- `CATPAD_DATA`: where the projects are kept (see "Projects"), and the kit
-- `CATPAD_AUTO_SETUP`: `1` makes catpad set itself up when something is missing: unpack the kit, or run `lake update` when a Lean project has no Mathlib. The app does this by default
-- `CATPAD_KIT_ARCHIVE`, `CATPAD_KIT_DIR`, `CATPAD_KIT_URL`: a kit archive to unpack, an unpacked kit to run on, and where to download the kit from (see "The kit")
-- `CATPAD_UPDATE_CHECK`: `0` stops catpad asking GitHub for a newer release
+- `CATPAD_LEAN_DIR`: a Lake project with Mathlib. `run.sh` sets it to `./lean`
+- `CATPAD_PROJECTS`: where the projects are kept, default `~/catpad` (see "Projects")
+- `CATPAD_DATA`: where catpad keeps its own files (see "Projects")
+- `CATPAD_AUTO_SETUP`: `1` makes the server run `lake update` itself when the Lean project has no Mathlib. `run.sh` does that before it starts the server
 - `CATPAD_SANDBOX`: `0` turns the Lean sandbox off
 - `CATPAD_AGENT`, `CATPAD_AGENT_MODEL`, `CATPAD_LLM_URL`, `CATPAD_LLM_MODEL`, `CATPAD_LLM_KEY`, `CATPAD_FUNCTORIAL_URL`, `CATPAD_FUNCTORIAL_KEY`: the agent, as above. A choice made in Connect Your Agent wins over these
 - `CATPAD_DEBUG`: `1` logs what the language server reports
 - `LEAN_TIMEOUT_MS`: how long one Lean check may take, default 60000
 - `CATPAD_DRY_RUN`: `1` makes `run.sh` run its checks, print what it would start, and exit
 
-Nothing is built or cached in this directory. The compiled prelude and the rendered diagrams go to `~/.cache/catpad`, and the projects to the data directory.
+Nothing is built or cached in this directory. The compiled prelude and the rendered diagrams go to `~/.cache/catpad`, and the projects to `~/catpad`.
 
 ## Drawing
 
@@ -239,20 +173,31 @@ Lean puts every item in one state, and the picture shows it:
 | state | meaning | in the picture |
 | --- | --- | --- |
 | `ok` | bound to a term that fits where it is drawn | ink |
+| `loose` | bound, and it fits, but what the picture says with it is not proved. The page calls it "unproved" | dim amber |
 | `hole` | drawn, with no term yet | amber, dashed or dotted, `?` |
 | `open` | bound, and nothing contradicts it, but one of its ends is a hole | dim amber |
 | `mismatch` | bound to a term that does not fit | red, and the end it does not fit at lights up when you select it |
 | `error` | the term does not elaborate, or it names something missing | red |
 
-A `hole` is a warning in the buffer, a `mismatch` or an `error` is an error. One item failing does not stop the rest of the diagram from being checked and drawn.
+A `hole` or a `loose` item is a warning in the buffer, a `mismatch` or an `error` is an error. One item failing does not stop the rest of the diagram from being checked and drawn.
 
-A diagram is `checked` when every item is `ok`, a `sketch` when some are holes or open, and in `clash` when something does not fit. The card's header says which. A sketch is a fine thing to keep around: it is a drawing whose mathematics is not all there yet, and it says so.
+A diagram is `checked` when every item is `ok`, a `sketch` when some are holes, open or loose, and in `clash` when something does not fit. The card's header says which. A sketch is a fine thing to keep around: it is a drawing whose mathematics is not all there yet, and it says so.
 
 When an object is a hole and a bound arrow ends at it, the inspector says what the arrow needs it to be, and one click binds it.
 
 ### Asking the agent
 
 "Ask the agent" on a diagram that is not checked, or on one item in the inspector, hands the drawing over. The request is `agent/resolve.md`, filled in with the diagram's source, every item's line and state, what the arrows say about the holes, and what you drew since the agent's last turn. It tells the agent that the drawing is the specification: it may add or change the `:= term` of items that do not check and the Lean above the diagram, and it may not move, rename, re-route or delete what you drew. If what you drew cannot be true, it says so and leaves the hole. Edit that file to change the request.
+
+## Learning
+
+Formalize, Explore and Draw have the agent do the work. **Learn** has you do it. Write what you want to understand in the notes (a name like "the product of two sets", an identity, a paragraph out of a paper), or select part of the notes or the Lean, and press Learn.
+
+The agent builds a lesson in the buffer: a setting that compiles, one worked example, and then three to six exercises that do not compile, each under a comment `-- EXERCISE n: ...`. A definition has `_` where its body goes, and Lean answers with the type that is wanted. A proof stops at `done`, and Lean prints the goal that is left. The diagram at the end is a sketch: some of its items have no `:= term`, and at most one arrow is bound to the wrong map, for you to find. Before it takes the answers out, the agent checks the finished lesson, so every red line can be solved. That finished version is on screen for a few seconds while Lean checks it. Look away if you mind.
+
+From then on the errors are the exercises, Lean is the examiner, and the agent is the tutor. Ask it for a hint and it reads the error with you, then names the idea, then works a neighbouring example. It gives the answer only when you ask for the answer. The lesson is done when Lean reports no errors and the diagram is `checked`.
+
+The request is `agent/learn.md`, filled in with the topic and what the buffer holds. Edit that file to change how lessons are built and how the tutor behaves.
 
 ## The diagram command
 
@@ -281,7 +226,11 @@ diagram "A sketch"
 
 `cell F G := η` does the same one level up. It reads a source and target off the type of `η` (a natural transformation or any 2-morphism `F ⟶ G`, a natural isomorphism `F ≅ G`, an equation `f = g`) and compares them with the terms bound to the arrows named `F` and `G`.
 
-`comm` only checks that its term is a proof. It shows the statement. It does not check that the statement is about the arrows around it. A `cell` between two arrows bound to an equation is checked against both.
+### Categories and commuting cells
+
+**A picture can look like a category and not be one.** A `CategoryStruct` gives a type `𝟙` and `≫` and promises nothing about them. Subtraction on ℤ is a fine `comp`, and it is not associative. So `diagram` asks where each `⟶` arrow's composition comes from. With a `Category` instance (or a `Bicategory`) behind it the arrow is `ok`. With a bare `CategoryStruct`, Lean tries to prove the three laws by itself: `id_comp`, `comp_id` and `assoc`, by `aesop_cat` and then `simp`, `ring`, `omega` and `grind` on the unfolded definitions. If they all go through, the arrow is `ok`. If not it is `loose`: drawn, warned about, with the laws that did not go through named, and the diagram stays a sketch until someone proves them. For subtraction that is `id_comp` and `assoc`, and nobody will. Arrows of a bare `Quiver` do not compose and are `ok`.
+
+`comm` is checked the same way. It is `ok` when its proof concludes in an equation whose two sides are composites (`≫`, `∘`, `⋙`, or a bundled map's own `.comp`) of the terms the drawn arrows are bound to, coercions such as `e.toMonoidHom` aside, along two paths with the same start and the same end. Select the ⟳ and the two paths light up. A proof of something else is `loose`, and a proof of `≠` is a `mismatch`. The proof may take hypotheses, and a side that is only a hypothesis reads as "any such arrow", which is how a uniqueness cell is stated. The position of the ⟳ is drawing: Lean does not check that it sits inside the cell its paths bound.
 
 ## How it works
 
@@ -291,7 +240,7 @@ diagram "A sketch"
 - `agent.ts` runs the agent loop and the MCP endpoint on top of the same Lean session.
 - `history.ts` keeps the commits in SQLite, through Bun's built-in `bun:sqlite`.
 - `projects.ts` keeps the projects and reads and writes `.catpad` files. `paths.ts` says where catpad's own files are and where the user's go.
-- `update.ts` finds a newer release and installs it, and `src/main/index.ts` is the desktop app.
+- `setup.ts` says what catpad needs on the machine, for the page's "Set up…".
 - `web/` is the page: plain JavaScript, no build. `web/machine.js` is read by the server too.
 
 ### Both directions
@@ -311,7 +260,7 @@ Everything that can be in more than one condition has its states named, with the
 
 | what | states | where |
 | --- | --- | --- |
-| an item of a diagram | ok, open, hole, mismatch, error | `lean/Prelude.lean` |
+| an item of a diagram | ok, loose, open, hole, mismatch, error | `lean/Prelude.lean` |
 | a diagram | empty, checked, sketch, clash | `diagramState` |
 | Lean, the process | stopped, starting, ready, failed | `server.ts` |
 | Lean, the document | closed, elaborating, elaborated | `server.ts` |
@@ -331,7 +280,7 @@ Two of these gate drawing. A diagram can be drawn in only when the editor and Le
 - The server listens on 127.0.0.1 only.
 - Its WebSocket only accepts its own page.
 - The MCP endpoint refuses browser-originated requests.
-- Lean is sandboxed on macOS and Linux, because `#eval` in the buffer can run IO. Windows has no sandbox for it yet, so there a pad's `#eval` can do what you can. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
+- Lean is sandboxed, because `#eval` in the buffer can run IO. The sandbox has no network and cannot write outside its temp directory. On Linux (bubblewrap) it sees only `/usr`, the toolchain, the Lean project and the prelude. On macOS (`sandbox-exec`) it cannot read file contents under your home directory apart from those, but file names there and system files such as `/etc/hosts` stay readable. `CATPAD_SANDBOX=0` turns it off.
 
 ## Projects
 
@@ -351,7 +300,7 @@ A `.catpad` file is JSON, small enough to read:
 
 It is the project's content. The history stays behind: it is the project's working memory, and it does not travel.
 
-The server keeps the projects, not the browser. They live in the data directory: `~/Library/Application Support/catpad` on macOS, `$XDG_DATA_HOME/catpad` (usually `~/.local/share/catpad`) on Linux, or `CATPAD_DATA`. Each project is a folder in `projects/` with its file, `project.catpad`, written a moment after every change, and its history, `history.db`. `state.json` says which project was open last. A `catpad.db` from before there were projects becomes a project named `catpad`, once.
+The server keeps the projects, not the browser. They live in `~/catpad`, or `CATPAD_PROJECTS`, where you can find them, back them up and put them under git. Projects from a catpad that kept them in its data directory move there on the first start. Each project is a folder there with its file, `project.catpad`, written a moment after every change, and its history, `history.db`. `state.json` says which project was open last. A `catpad.db` from before there were projects becomes a project named `catpad`, once.
 
 ## History
 
@@ -365,55 +314,6 @@ Each project keeps a history in its own SQLite database. It works like git, for 
 - The agent goes back too. Each commit keeps the agent's own state at that moment, and going to a commit gives the agent exactly the context it had then: what was said later is not in it. With Claude Code that is the session, resumed at the commit's last message in a copy of its own (`--resume-session-at`, `--fork-session`). With an OpenAI-compatible server it is the message list. If the state cannot be used (Claude Code deletes old sessions), the agent starts afresh and is given the restored conversation as text.
 
 Parts are stored once, by the hash of their content (`history.ts` has the schema), so commits that share their notes or a diagram's SVG share the row.
-
-## The desktop app
-
-catpad is also an [Electrobun](https://electrobun.dev "Electrobun: desktop apps in TypeScript with Bun") app. The app runs the same server `run.sh` starts and opens a window on it, so it is the same page, with the same projects. `src/main/index.ts` is the whole of the app's own code. What it adds:
-
-- the login shell's `PATH`, which an app started from the Dock or a desktop menu does not get, so `claude` and the other agents are found
-- `config.env` in the data directory, read the way `run.sh` reads `.env`
-- a free port, so a checkout running on 8792 is not in the way
-- setting itself up on the first start: it unpacks the kit it came with (see "The kit"). Set `CATPAD_LEAN_DIR` in `config.env` to use a Lean and Mathlib of your own instead
-- a file dialog for Import, and Export that shows the file in Finder or the file manager
-- a menu bar on macOS: File (New Project ⌘N, Open Example, Import ⌘O, Export ⌘E, Projects ⌘P, History ⌘Y), Edit, AI (Connect Your Agent ⌘K, Formalize, Explore, Draw, Stop, New Conversation), View (Zoom In ⌘=, Zoom Out ⌘−, Actual Size ⌘0, show or hide the notes ⌘B) and Window. Its commands go to the app's own window, which does what its buttons do. In a browser, and in the app on Linux, the page has the same File, AI and View menus in its header
-- zoom: the webview's own page zoom, so the text and the diagrams grow together and stay lined up. It is kept across launches
-
-The app brings Lean, Mathlib, tectonic and poppler with it, as the kit, and unpacks them on its first start without asking for anything. "Set up catpad" opens by itself and shows the progress. On Linux it also recommends bubblewrap, Lean's sandbox, which needs your password, so it shows the command; catpad works without it. `setup.ts` says what is taken from where, and `scripts/smoke.sh` starts each packaged app on a clean machine before every release and has it check a theorem and draw a diagram. On Linux it does that with the network taken away, so what passes is what the download can do alone.
-
-The icon is a commuting triangle in Functorial's style: a black rounded square and a heavy white mark with Computer Modern arrowheads, the heads taken from Functorial's ⟹. `scripts/icon.ts` draws it, and writes the macOS icon set, the Linux icon and the favicons.
-
-```sh
-bun install
-bun run app      # build and run it from this checkout
-bun run build    # package it for this machine: the app and its installer in artifacts/
-```
-
-Electrobun's toolchain comes through [Hutch](https://docs.electrobun.dev/electrobun/guides/hutch/ "Hutch, Electrobun's build tool"), which the `electrobun` package fetches the first time it runs. It builds for the machine it runs on: macOS on a Mac, Linux on Linux, Windows on Windows.
-
-## Releases and updates
-
-Versions are [semver](https://semver.org "Semantic Versioning"), and the version is the one in `package.json`. `CHANGELOG.md` is the build log: every release, the day it was cut, the commit it was cut from, and the commits that went into it.
-
-```sh
-bun run release patch     # 0.1.0 → 0.1.1   (minor, major, or an exact version such as 0.3.0-rc.1)
-git push origin main v0.1.1
-```
-
-`scripts/release.ts` checks that the tree is clean and on main, writes the version and the changelog entry, commits, and tags. `--dry-run` shows the entry and changes nothing. Pushing the tag starts `.github/workflows/release.yml`, which builds the app on macOS (Apple silicon), Linux (x86-64, on Ubuntu 24.04, with Chromium inside) and Windows (x86-64, with the system's WebView2), builds the kit for each platform or takes the one already published for these pins (`scripts/kit.ts`), wraps the Linux build and its kit as an AppImage (`scripts/appimage.sh`), builds the macOS disk image with the kit in the app, starts each packaged app and has it set itself up, check a theorem against Mathlib and draw a diagram (`scripts/smoke.sh`, `scripts/e2e.ts`), and only then publishes the release: the DMG, the AppImage, the Windows installer, the update bundles, each platform's full build log and `SHA256SUMS`. The kit is published beside it, once, as the release `kit-<id>`. A version with a pre-release suffix is published as a pre-release. Actions → Release → Run workflow builds and checks without publishing.
-
-### Signing for macOS
-
-Without an Apple Developer ID the app is signed ad hoc (`scripts/postwrap.ts`): macOS opens a downloaded copy only after the user allows it once. With one, the release workflow signs and notarizes it, and a downloaded DMG opens like any other app. It needs these repository secrets (Settings → Secrets and variables → Actions):
-
-- `MACOS_CERTIFICATE`: the Developer ID Application certificate with its key, exported from Keychain Access as a .p12, then `base64 -i cert.p12`
-- `MACOS_CERTIFICATE_PASSWORD`: the .p12's password
-- `MACOS_DEVELOPER_ID`: the certificate's name, `Developer ID Application: Your Name (TEAMID)`
-- `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY`: an App Store Connect API key (Users and Access → Integrations), for notarizing; the last is the .p8 file's text
-
-catpad looks for a newer release when it starts and every six hours, and the version in the header checks when you click it. When there is one, an "Update to vX.Y.Z" button appears. Pressing it commits and saves the pad first, and then:
-
-- The app downloads the new bundle from the release, replaces itself, and starts again. The apps look at the newest release's files (`releases/latest/download/`), so they never update to a pre-release.
-- A checkout started by `run.sh` runs `git pull --ff-only` and starts the server again (it exits with 75, and `run.sh` starts it). It only does this on a clean main. Otherwise it says why, and you pull yourself.
 
 ## License
 

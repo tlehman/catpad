@@ -25,7 +25,7 @@
 // Positions are the language server's everywhere: { line, ch }, lines from 0,
 // columns in UTF-16 units, which are JavaScript's own string indices.
 
-import { machine, stateOf, diagramState, tallyText, itemLabel, suggestions, STATE_WORD } from "/machine.js";
+import { machine, stateOf, diagramState, tallyText, itemLabel, suggestions, STATE_WORD, ITEM_STATES } from "/machine.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
@@ -78,8 +78,11 @@ const MATH = /\$\$([\s\S]+?)\$\$|\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$/g;
 // `hid` is what is folded away, [{ from, to }] in order: the copy leaves those
 // ranges out, as the textarea does, but is still read as the whole text, so a
 // comment that closes inside a fold is closed.
-function highlight(src, hid = []) {
-  let out = "";
+function highlight(src, hid = [], math = true) {
+  // An empty element where each line starts, and one after the last: the editor reads off them where the rows are.
+  const LN = '<i class="ln"></i>';
+  const put = (t) => esc(t).replace(/\n/g, "\n" + LN);
+  let out = LN;
   const maths = [];
   let lineStart = true; // only whitespace so far on this line
   // The part of src[a, b) that shows. Asked for in order, so `k` only moves forward.
@@ -96,22 +99,22 @@ function highlight(src, hid = []) {
   };
   const comment = (text, at) => {
     let html = "", last = 0;
-    for (const m of text.matchAll(MATH)) {
+    for (const m of math ? text.matchAll(MATH) : []) {
       const tex = (m[1] ?? m[2]).trim();
       const from = at + m.index, to = from + m[0].length;
       const before = vis(at + last, from), body = vis(from, to);
       last = m.index + m[0].length;
       // A formula that is empty, or partly folded away, is text like the rest.
-      if (!tex || body !== m[0]) { html += esc(before + body); continue; }
-      html += esc(before) + `<span class="tex">${esc(body)}</span>`;
+      if (!tex || body !== m[0]) { html += put(before + body); continue; }
+      html += put(before) + `<span class="tex">${put(body)}</span>`;
       maths.push({ from, to, tex, display: m[1] != null });
     }
-    return `<span class="com">${html + esc(vis(at + last, at + text.length))}</span>`;
+    return `<span class="com">${html + put(vis(at + last, at + text.length))}</span>`;
   };
   for (const m of src.matchAll(TOKEN)) {
     const [all, block, line, str, hash, num, word] = m;
-    const span = (cls) => { const t = vis(m.index, m.index + all.length); return t ? `<span class="${cls}">${esc(t)}</span>` : ""; };
-    const plain = () => esc(vis(m.index, m.index + all.length));
+    const span = (cls) => { const t = vis(m.index, m.index + all.length); return t ? `<span class="${cls}">${put(t)}</span>` : ""; };
+    const plain = () => put(vis(m.index, m.index + all.length));
     if (block || line) out += comment(all, m.index);
     else if (str) out += span("str");
     else if (hash) out += span("kw");
@@ -124,7 +127,7 @@ function highlight(src, hid = []) {
     if (all.includes("\n")) lineStart = true;
     else if (/\S/.test(all)) lineStart = false;
   }
-  return { html: out, maths };
+  return { html: out + "\n" + LN, maths };
 }
 
 // What can be folded in `src`: [{ head, end }] in lines, in order of `head`,
@@ -219,11 +222,60 @@ const editor = (() => {
   let past = [], at = -1; // [{ view, doc, folds }]: what the textarea has held, and where in that it is now
   let busy = false; // the editor is changing the textarea itself
   let maths = [], shownMath = "";
+  let fit = []; // per formula: the width its source is squeezed to, or null while the source keeps its own
   let onChange = () => {}, onCursor = () => {};
   let markList = [], findList = [], bandList = [], gutterMarks = new Map(), lensList = new Map();
   // `raw` is true while text that nobody typed goes in: no abbreviations, no completion.
   // `onEdit` is called after every change of the buffer, whoever made it.
   const api = { keyHook: null, onEdit: null, box, ta, raw: false };
+
+  // What the user can switch on and off (the command menu, ⌘K), kept from one visit to the next.
+  // `wrap`: long lines go on at the next row instead of off to the right. `numbers`: line numbers in the gutter.
+  // `math`: the math in comments is typeset. `lens`: a line's first message is written at its end.
+  const OPTS = "catpad.editor";
+  const opts = { wrap: false, numbers: true, math: true, lens: true };
+  try {
+    const s = JSON.parse(localStorage.getItem(OPTS));
+    for (const k in opts) if (typeof s?.[k] === "boolean") opts[k] = s[k];
+  } catch {}
+  // With word wrap a row is as high as its line needs, and the only one who knows is the browser. And there
+  // are two answers, because the text is laid out twice. What is seen is the highlighted copy, where a formula
+  // takes up the width of the formula: `tops` is where each of its rows starts, and after the last, where it
+  // ends, read off the markers `highlight` leaves at the start of every line. The textarea holds the source of
+  // every formula at full length, so a line with a formula can take more rows there: `rawTops` is the same for
+  // the textarea, read off the ruler, which holds every line of the view as a block of its own in the
+  // textarea's font and width. Without word wrap every row is LH in both.
+  //
+  // All the textarea shows is the caret and the selection, and the lines those are on show their source in the
+  // copy too (paintMath), so there the two layouts are the same but for where they start. `align` moves the
+  // textarea by that difference, and the caret is where its character is drawn.
+  const ruler = el("div", "ruler");
+  let tops = null, rawTops = null;
+  const rowTop = (r) => (tops ? tops[Math.max(0, Math.min(r, tops.length - 1))] : PAD + r * LH);
+  const rowHeight = (r) => (tops ? rowTop(r + 1) - rowTop(r) : LH);
+  const measureRaw = () => {
+    if (!opts.wrap) { rawTops = null; ruler.remove(); ta.style.height = ""; return; }
+    if (!ruler.isConnected) hl.parentNode.prepend(ruler);
+    ruler.innerHTML = view.split("\n").map((l) => `<div>${esc(l)}</div>`).join("");
+    rawTops = [PAD];
+    for (const d of ruler.children) rawTops.push(rawTops.at(-1) + d.offsetHeight);
+    // High enough for all of its text wherever `align` puts it, so it never scrolls inside itself.
+    ta.style.height = rawTops.at(-1) + innerHeight + "px";
+  };
+  const measure = () => {
+    if (!opts.wrap) { tops = null; return; }
+    const ys = [...hl.querySelectorAll("i.ln")].map((m) => m.getBoundingClientRect().top);
+    tops = ys.map((y) => PAD + Math.round(y - ys[0]));
+  };
+  const align = () => {
+    let dy = 0;
+    if (tops && rawTops && document.activeElement === ta) {
+      const r = rowOf[position(toDoc(ta.selectionStart, true)).line];
+      dy = rowTop(r) - rawTops[Math.max(0, Math.min(r, rawTops.length - 1))];
+    }
+    const t = dy ? `translateY(${dy}px)` : "";
+    if (ta.style.transform !== t) ta.style.transform = t;
+  };
 
   const eol = (l) => (l + 1 < starts.length ? starts[l + 1] - 1 : doc.length);
   // Which lines show. After the folds change.
@@ -301,7 +353,8 @@ const editor = (() => {
     for (let l = Math.max(0, from); l <= Math.min(to, starts.length - 1); l++) on.add(rowOf[l]);
     return [...on].map((r) => {
       const d = el("div", cls);
-      d.style.top = PAD + r * LH + "px";
+      d.style.top = rowTop(r) + "px";
+      if (tops) d.style.height = rowHeight(r) + "px";
       return d;
     });
   };
@@ -334,24 +387,36 @@ const editor = (() => {
       const head = position(h.from).line, n = position(h.to).line - head;
       after(toView(h.from), `<span class="more ${worst(head)}" data-at="${h.from}">⋯ ${n} line${n > 1 ? "s" : ""}</span>`);
     }
-    for (const [line, l] of lensList) {
+    for (const [line, l] of opts.lens ? lensList : []) {
       if (line >= starts.length || rows[rowOf[line]] !== line) continue;
       after(toView(eol(line)), `<span class="lens ${l.cls}">${esc(l.text)}</span>`);
     }
+    // The formulas take up here what they take up in the highlighted copy, so a mark after one is where its text is.
+    const texAt = new Map(), texEnd = new Set();
+    maths.forEach((m, i) => {
+      const a = toView(m.from), b = toView(m.to);
+      cuts.add(a);
+      cuts.add(b);
+      texAt.set(a, fit[i] == null ? `<span class="tex">` : `<span class="tex fit" style="width:${fit[i]}px">`);
+      texEnd.add(b);
+    });
     const pts = [...cuts].sort((a, b) => a - b);
     let html = "";
     for (let i = 0; i + 1 < pts.length; i++) {
       const [a, b] = [pts[i], pts[i + 1]];
       if (tail.has(a)) html += tail.get(a);
+      if (texAt.has(a)) html += texAt.get(a);
       const cls = [...new Set(ms.filter((m) => m[0] <= a && m[1] >= b).map((m) => m[2]))].join(" ");
       html += cls ? `<mark class="${cls}">${esc(v.slice(a, b))}</mark>` : esc(v.slice(a, b));
+      if (texEnd.has(b)) html += "</span>";
     }
     marks.innerHTML = html + (tail.get(v.length) ?? "") + "\n";
     bands.replaceChildren(...bandList.flatMap((b) => stripes(b.from, b.to, b.cls)));
     // Each row's number is its line's in the buffer, and next to it the handle of what starts there.
     gutter.replaceChildren(
-      ...rows.map((l) => {
+      ...rows.map((l, n) => {
         const row = el("span", worst(l), String(l + 1));
+        if (tops) row.style.height = rowHeight(n) + "px";
         const r = regions.get(l);
         const handle = el("i", !r ? "" : shutAt.has(r.from) ? "fold shut" : "fold");
         if (r) handle.dataset.line = l;
@@ -360,21 +425,31 @@ const editor = (() => {
       }),
     );
   };
-  // The math in the comments, typeset over its own source. The textarea cannot
-  // hold anything but text, so a formula gets exactly the box its source takes
-  // up: the source turns transparent and the formula is drawn in that box,
-  // shrunk if it is too big for it. A formula the caret or the selection
-  // touches shows its source instead, and so does one KaTeX cannot parse.
+  // The math in the comments, typeset over its own source. The source turns
+  // transparent and the formula is drawn in its box. An inline formula is
+  // nearly always narrower than its source, so its source is squeezed to the
+  // formula's width and the rest of the line closes up behind it. A display
+  // formula keeps the box of its source, and is shrunk if it is too big for it.
+  //
+  // The textarea cannot be squeezed: it holds nothing but text. So a line the
+  // caret or the selection is on shows its source, every formula on it, and
+  // there the two layers agree again. A formula KaTeX cannot parse shows its
+  // source too. With word wrap a squeezed line can also take fewer rows than
+  // it does in the textarea: see `align`.
   const mathOpen = () => {
     if (document.activeElement !== ta) return "";
     const [a, b] = [toDoc(ta.selectionStart), toDoc(ta.selectionEnd, true)];
-    return maths.map((m, i) => (a <= m.to && b >= m.from ? i : -1)).filter((i) => i >= 0).join();
+    return maths.map((m, i) => (a <= m.b && b >= m.a ? i : -1)).filter((i) => i >= 0).join();
+  };
+  const squeeze = (span, w) => {
+    if (!span) return;
+    span.classList.toggle("fit", w != null);
+    span.style.width = w == null ? "" : w + "px";
   };
   const paintMath = () => {
     shownMath = mathOpen();
     const open = new Set(shownMath ? shownMath.split(",").map(Number) : []);
-    const spans = hl.querySelectorAll(".tex");
-    const origin = math.getBoundingClientRect();
+    const spans = hl.querySelectorAll(".tex"), twins = marks.querySelectorAll(".tex");
     const out = [];
     maths.forEach((m, i) => {
       const src = spans[i];
@@ -382,19 +457,35 @@ const editor = (() => {
       src?.classList.toggle("raw", html == null);
       src?.classList.toggle("bad", html == null && !open.has(i) && !!globalThis.katex);
       if (html == null) return;
-      // One rectangle per line of source: the box is their union.
-      const rs = [...src.getClientRects()].filter((r) => r.width > 0);
-      if (!rs.length) return src.classList.add("raw");
-      const left = Math.min(...rs.map((r) => r.left)), right = Math.max(...rs.map((r) => r.right));
-      const top = Math.min(...rs.map((r) => r.top)), bottom = Math.max(...rs.map((r) => r.bottom));
       const d = el("div", m.display ? "m display" : "m");
-      Object.assign(d.style, { left: left - origin.left + "px", top: top - origin.top + "px", width: right - left + "px", height: bottom - top + "px" });
       const inner = el("span");
       inner.innerHTML = html;
       d.append(inner);
-      out.push([d, inner]);
+      out.push([d, inner, i]);
     });
     math.replaceChildren(...out.map(([d]) => d));
+    // How wide each inline formula is, at the size at which it fits the height of a line: its source gets that width.
+    fit = maths.map(() => null);
+    for (const [w, h, i] of out.map(([, inner, i]) => [inner.offsetWidth, inner.offsetHeight, i])) {
+      if (!maths[i].display && w > 0 && h > 0) fit[i] = Math.ceil(w * Math.min(1, (LH + 4) / h));
+    }
+    maths.forEach((_, i) => { squeeze(spans[i], fit[i]); squeeze(twins[i], fit[i]); });
+    // Now the text is where it stays. One rectangle per line of source: a formula's box is their union.
+    measure();
+    align();
+    const origin = math.getBoundingClientRect();
+    const boxes = out.map(([, , i]) => {
+      const rs = [...spans[i].getClientRects()].filter((r) => r.width > 0);
+      if (!rs.length) return null;
+      const left = Math.min(...rs.map((r) => r.left)), right = Math.max(...rs.map((r) => r.right));
+      const top = Math.min(...rs.map((r) => r.top)), bottom = Math.max(...rs.map((r) => r.bottom));
+      return { left: left - origin.left + "px", top: top - origin.top + "px", width: right - left + "px", height: bottom - top + "px" };
+    });
+    out.forEach(([d, , i], j) => {
+      if (boxes[j]) return Object.assign(d.style, boxes[j]);
+      d.hidden = true;
+      spans[i].classList.add("raw");
+    });
     // Measure them all, then shrink the ones that do not fit.
     const sizes = out.map(([d, inner]) => [d.clientWidth / inner.offsetWidth, (d.clientHeight + 4) / inner.offsetHeight]);
     out.forEach(([, inner], i) => {
@@ -403,19 +494,36 @@ const editor = (() => {
     });
   };
   const paint = () => {
-    const h = highlight(doc, hid);
-    hl.innerHTML = h.html + "\n";
-    maths = h.maths;
+    const h = highlight(doc, hid, opts.math);
+    hl.innerHTML = h.html;
+    // `a` and `b` are the ends of the lines a formula is on.
+    maths = h.maths.map((m) => ({ ...m, a: starts[position(m.from).line], b: eol(position(m.to).line) }));
+    measureRaw();
     paintMath();
     paintMarks();
   };
-  // Moving the caret into or out of a formula swaps its source and its picture.
-  const caretMoved = () => { if (mathOpen() !== shownMath) paintMath(); };
+  // The formulas again, and with word wrap whatever is placed by row: squeezing a line can change how many it takes.
+  const typeset = () => { paintMath(); if (opts.wrap) paintMarks(); };
+  // Moving the caret onto or off a line with a formula swaps its source and its picture.
+  const caretMoved = () => { if (mathOpen() !== shownMath) typeset(); else align(); };
   document.addEventListener("selectionchange", caretMoved);
   ta.addEventListener("focus", caretMoved);
   ta.addEventListener("blur", caretMoved);
   // KaTeX's fonts arrive after the first paint, and change every formula's size.
-  document.fonts?.addEventListener?.("loadingdone", paintMath);
+  document.fonts?.addEventListener?.("loadingdone", typeset);
+  // With word wrap, a pane that changes its width changes where the lines break.
+  let wide = 0, resized = false;
+  new ResizeObserver(() => {
+    const w = hl.clientWidth;
+    if (!opts.wrap || w === wide || resized) return;
+    resized = true;
+    requestAnimationFrame(() => { resized = false; wide = hl.clientWidth; measureRaw(); typeset(); });
+  }).observe(hl);
+  const dress = () => {
+    box.classList.toggle("wrap", opts.wrap);
+    box.classList.toggle("nonum", !opts.numbers);
+  };
+  dress();
 
   let lastCursor = -1;
   const cursorMoved = () => {
@@ -603,6 +711,66 @@ const editor = (() => {
     }
   });
 
+  // The offset in the view of the character drawn at a point of the screen, if text is drawn there.
+  const viewAt = (x, y) => {
+    ta.style.pointerEvents = "none";
+    const r = document.caretRangeFromPoint?.(x, y);
+    ta.style.pointerEvents = "";
+    if (!r || !hl.contains(r.startContainer)) return null;
+    const pre = document.createRange();
+    pre.setStart(hl, 0);
+    pre.setEnd(r.startContainer, r.startOffset);
+    return pre.toString().length;
+  };
+  // A click is the textarea's, and the textarea puts the caret where it has the character. While formulas are
+  // squeezed that is not where the character is drawn: further along its line, and with word wrap maybe on
+  // another row. So then the mouse is read here, against the drawing: a click puts the caret there, a double
+  // click takes the word, a triple click the line, Shift and dragging extend from where the selection began.
+  let drag = null; // { a, b }: what the press took, which the drag keeps
+  const WORD = /[\p{L}\p{N}_'.!?]/u;
+  const taken = (v, clicks) => {
+    if (clicks === 2) {
+      let a = v, b = v;
+      while (a > 0 && WORD.test(view[a - 1])) a--;
+      while (b < view.length && WORD.test(view[b])) b++;
+      return { a, b };
+    }
+    if (clicks > 2) {
+      const end = view.indexOf("\n", v);
+      return { a: view.lastIndexOf("\n", v - 1) + 1, b: end < 0 ? view.length : end + 1 };
+    }
+    return { a: v, b: v };
+  };
+  const dragTo = (now) => {
+    const a = Math.min(drag.a, now.a), b = Math.max(drag.b, now.b);
+    ta.setSelectionRange(a, b, now.a < drag.a ? "backward" : "forward");
+  };
+  ta.addEventListener("mousedown", (e) => {
+    if (e.button || !fit.some((w) => w != null)) return;
+    const v = viewAt(e.clientX, e.clientY);
+    if (v == null) return;
+    e.preventDefault();
+    const had = document.activeElement === ta;
+    ta.focus({ preventScroll: true });
+    const now = taken(v, e.detail);
+    if (e.shiftKey && had) {
+      const from = ta.selectionDirection === "backward" ? ta.selectionEnd : ta.selectionStart;
+      drag = { a: from, b: from };
+    } else drag = now;
+    dragTo(now);
+  });
+  document.addEventListener("mousemove", (e) => {
+    if (!drag) return;
+    if (!(e.buttons & 1)) { drag = null; return; }
+    // Past the top or the bottom of the editor, it scrolls.
+    const r = box.getBoundingClientRect();
+    if (e.clientY < r.top + 4) box.scrollTop -= LH;
+    else if (e.clientY > r.bottom - 4) box.scrollTop += LH;
+    const v = viewAt(Math.max(r.left + 1, Math.min(e.clientX, r.right - 1)), Math.max(r.top + 1, Math.min(e.clientY, r.bottom - 1)));
+    if (v != null) dragTo({ a: v, b: v });
+  });
+  document.addEventListener("mouseup", () => { drag = null; });
+
   // The text node and index inside the highlighted copy that offset `o` of the view falls on.
   const nodeAt = (o) => {
     const walk = document.createTreeWalker(hl, NodeFilter.SHOW_TEXT);
@@ -684,7 +852,7 @@ const editor = (() => {
     },
     // Scrolls to a line. A hidden line stays hidden: it is its fold's first line that shows.
     reveal(line) {
-      const y = PAD + rowOf[Math.max(0, Math.min(line, starts.length - 1))] * LH;
+      const y = rowTop(rowOf[Math.max(0, Math.min(line, starts.length - 1))]);
       if (y < box.scrollTop + 2 * LH || y > box.scrollTop + box.clientHeight - 4 * LH) box.scrollTo({ top: Math.max(0, y - box.clientHeight / 3), behavior: "smooth" });
     },
     // Scrolls to the buffer's [from, to), opening whatever hides it.
@@ -699,6 +867,16 @@ const editor = (() => {
       this.reveal(line);
     },
     foldAll,
+    // The editor's options, and switching one.
+    options: opts,
+    option(name, on = !opts[name]) {
+      if (!(name in opts) || opts[name] === !!on) return;
+      opts[name] = !!on;
+      try { localStorage.setItem(OPTS, JSON.stringify(opts)); } catch {}
+      dress();
+      if (name === "wrap") box.scrollLeft = 0;
+      paint();
+    },
     // Where offset `o` is on screen.
     rectAt(o) {
       const at = nodeAt(toView(o));
@@ -711,14 +889,8 @@ const editor = (() => {
     },
     // The offset of the character under a point of the screen, if there is one.
     offsetAt(x, y) {
-      ta.style.pointerEvents = "none";
-      const r = document.caretRangeFromPoint?.(x, y);
-      ta.style.pointerEvents = "";
-      if (!r || !hl.contains(r.startContainer)) return null;
-      const pre = document.createRange();
-      pre.setStart(hl, 0);
-      pre.setEnd(r.startContainer, r.startOffset);
-      const v = pre.toString().length;
+      const v = viewAt(x, y);
+      if (v == null) return null;
       const c = view[v];
       if (c == null || /\s/.test(c)) return null;
       const o = toDoc(v, true);
@@ -838,9 +1010,11 @@ function endOf(d, it, name) {
 
 function decorateDiagrams() {
   // Where the selected or hovered arrow does not fit, and where it cannot say yet: the ends themselves light up.
-  const clash = [], wanted = [];
+  const clash = [], wanted = [], path = [];
   for (const p of [state.sel, state.hov]) {
     const it = itemOf(p);
+    // The two paths a commuting cell is an equation between.
+    if (it?.kind === "comm") for (const k of [...(it.lhs ?? []), ...(it.rhs ?? [])]) path.push({ d: p.d, k });
     if (!it || (it.kind !== "hom" && it.kind !== "cell")) continue;
     for (const [fit, name] of [[it.srcFit, it.src], [it.tgtFit, it.tgt]]) {
       const end = fit === "bad" || fit === "open" ? endOf(p.d, it, name) : null;
@@ -855,9 +1029,10 @@ function decorateDiagrams() {
       e.classList.toggle("sel", same(p, state.sel));
       e.classList.toggle("hov", same(p, state.hov));
       e.classList.toggle("cur", state.cur.some((c) => same(c, p)));
-      for (const st of ["ok", "open", "hole", "mismatch", "error"]) e.classList.toggle("s-" + st, !!it && stateOf(it) === st);
+      for (const st of ITEM_STATES) e.classList.toggle("s-" + st, !!it && stateOf(it) === st);
       e.classList.toggle("clash", clash.some((c) => same(c, p)));
       e.classList.toggle("wanted", wanted.some((c) => same(c, p)));
+      e.classList.toggle("path", path.some((c) => same(c, p)));
       e.classList.toggle("movable", !!it?.at);
     });
   });
@@ -1310,7 +1485,7 @@ function renderDiagrams() {
     const st = $(".st", card);
     st.className = "st d-" + whole;
     st.textContent = whole === "checked" ? "checked" : whole === "empty" ? "empty" : `${whole} · ${tallyText(dg.items.filter((it) => stateOf(it) !== "ok"))}`;
-    st.title = { checked: "Every item is bound to a Lean term that fits where it is drawn.", empty: "Nothing drawn yet. Pick the Object tool and click in the card.", sketch: "Some items are drawn and not bound to Lean terms yet. Nothing contradicts anything.", clash: "At least one item does not fit where it is drawn, or does not elaborate." }[whole];
+    st.title = { checked: "Every item is bound to a Lean term that fits where it is drawn.", empty: "Nothing drawn yet. Pick the Object tool and click in the card.", sketch: "Some items are not bound to Lean terms yet, or what they say is not proved: an arrow whose composition Lean could not prove the category laws for, a ⟳ whose proof is not an equation between the arrows drawn. Select the item to see which. Nothing contradicts anything.", clash: "At least one item does not fit where it is drawn, or does not elaborate." }[whole];
     const ask = $(".ask", card);
     ask.hidden = whole !== "sketch" && whole !== "clash";
     ask.disabled = !agent.canAsk();
@@ -1414,7 +1589,7 @@ function paintStatus() {
   if (sync.is("dirty")) return; // for the moment of a typing pause: what it says is still the last thing known
   const errors = state.messages.filter((x) => x.severity === "error").length;
   // No errors is not the same as checked: a sketch has items Lean could not check yet.
-  const open = state.diagrams.flatMap((dg) => dg.items).filter((it) => ["hole", "open"].includes(stateOf(it)));
+  const open = state.diagrams.flatMap((dg) => dg.items).filter((it) => ["hole", "open", "loose"].includes(stateOf(it)));
   const ms = state.ms ?? 0;
   if (errors) return status(`${errors} error${errors > 1 ? "s" : ""}`, "bad");
   status(`checked in ${ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s"}${open.length ? ` · ${tallyText(open)}` : ""}`, open.length ? "busy" : "good");
@@ -1439,13 +1614,28 @@ function lineLinks(html) {
   });
 }
 
+// Math in prose: as in a comment (MATH), and as \(inline\) and \[display\] too, which agents also write.
+const PROSE_MATH = /\$\$(.+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)|\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$/g;
+// A display formula written over several lines.
+const TALL_MATH = /\$\$([^$]+?)\$\$|\\\[([\s\S]+?)\\\]/g;
+
 // Code spans are set aside first, so bold can wrap one (**`name`**) and a `**` inside one stays as it is.
-// With `links`, the places in the buffer it names become links (lineLinks), outside code spans.
+// Then the math, which KaTeX typesets. A formula it cannot read stays as it was written.
+// With `links`, the places in the buffer it names become links (lineLinks), outside code spans and math.
 const inline = (s, links = false) => {
-  const code = [];
-  const html = esc(s.replace(/`([^`\n]+)`/g, (_, c) => `\u0001${code.push(c) - 1}\u0001`)).replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  const code = [], math = [];
+  const text = s
+    .replace(/`([^`\n]+)`/g, (_, c) => `\u0001${code.push(c) - 1}\u0001`)
+    .replace(PROSE_MATH, (all, dd, db, ip, id) => {
+      const display = dd != null || db != null;
+      const tex = (dd ?? db ?? ip ?? id).replace(/\u0001(\d+)\u0001/g, (_, n) => "`" + code[n] + "`").trim();
+      const out = tex ? texHtml(tex, display) : null;
+      return out == null ? all : `\u0002${math.push(`<span class="tex${display ? " display" : ""}">${out}</span>`) - 1}\u0002`;
+    });
+  const html = esc(text).replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
   return (links ? html.split(/(<\/?strong>)/).map((part) => (part.startsWith("<") ? part : lineLinks(part))).join("") : html)
-    .replace(/\u0001(\d+)\u0001/g, (_, n) => `<code>${esc(code[n])}</code>`);
+    .replace(/\u0001(\d+)\u0001/g, (_, n) => `<code>${esc(code[n])}</code>`)
+    .replace(/\u0002(\d+)\u0002/g, (_, n) => math[n]);
 };
 
 function block(p, links = false) {
@@ -1475,7 +1665,9 @@ function markdown(src, { links = false } = {}) {
     .split("```")
     .map((part, i) => {
       if (i % 2) return `<pre>${esc(part.replace(/^[a-z0-9]*\n/, "").replace(/\n$/, ""))}</pre>`;
+      // A display formula becomes one line in a paragraph of its own, which `inline` reads.
       return part
+        .replace(TALL_MATH, (all, a, b) => (/\n\s*\n/.test(all) ? all : "\n\n$$" + (a ?? b).replace(/\s*\n\s*/g, " ").trim() + "$$\n\n"))
         .split(/\n\*\*\*\n|\n\s*\n/)
         .map((p) => p.replace(/^\*\*\*\n?/, "").trim())
         .filter(Boolean)
@@ -1648,7 +1840,8 @@ const notes = (() => {
 
 // The canned requests behind the quick actions. They are prompts: they say
 // what to do, what not to do, and what to report, because the agent reads
-// them with nothing else from the user.
+// them with nothing else from the user. Learn is not here: its request is a
+// template the server fills in (agent/learn.md).
 const QUICK = {
   formalize:
     "Formalize what is in the notes. State it in Lean 4 with Mathlib, in the buffer, and state it faithfully: the same quantifiers, the same domains, nothing stronger and nothing weaker than what is written. " +
@@ -1870,15 +2063,18 @@ const agent = (() => {
   // ---- sending ----
 
   // Not shown until the server echoes it as a `user` event, so a reload and this page tell the same story.
-  function ask(text, { attach = true } = {}) {
-    if (!text.trim() || !canAsk()) return false;
+  function post(m, attach) {
+    if (!canAsk()) return false;
     const selection = attach ? attachment() : null;
-    send({ type: "agent", text, ...(selection && { selection }) });
+    send({ ...m, ...(selection && { selection }) });
     if (selection) drop();
     pending = true;
     refresh();
     return true;
   }
+  const ask = (text, { attach = true } = {}) => !!text.trim() && post({ type: "agent", text }, attach);
+  // A lesson on the selection, or the notes: the server writes the request (agent/learn.md).
+  const learn = ({ attach = true } = {}) => post({ type: "learn" }, attach);
   const submit = () => { if (ask(prompt.value)) { prompt.value = ""; grow(); } };
   const grow = () => { prompt.style.height = "auto"; prompt.style.height = prompt.scrollHeight + 2 + "px"; };
   prompt.addEventListener("input", grow);
@@ -1892,7 +2088,7 @@ const agent = (() => {
   $("#backend").onclick = () => connectAgent.open();
   for (const b of document.querySelectorAll("[data-quick]")) {
     b.dataset.title = b.title;
-    b.onclick = () => ask(QUICK[b.dataset.quick]);
+    b.onclick = () => (b.dataset.quick === "learn" ? learn() : ask(QUICK[b.dataset.quick]));
   }
   refresh();
 
@@ -1900,6 +2096,7 @@ const agent = (() => {
     canAsk,
     why,
     ask,
+    learn,
     event: apply,
     // The server's whole log replaces whatever is on screen: after a reload, or a reconnect, they are the same conversation.
     hello(m) {
@@ -2186,7 +2383,7 @@ function openedProject(m) {
 
 const proj = (() => {
   const btn = $("#project-btn"), box = $("#projects"), list = $("#project-list"), name = $("#project-name"), picker = $("#project-file");
-  let current = null, all = [], inApp = false;
+  let current = null, all = [];
   const say = (text) => text && toast(text);
   // What is typed but not sent yet goes first, so the project that is left is saved as it is on screen.
   const ask = (m) => {
@@ -2217,7 +2414,7 @@ const proj = (() => {
   $("#project-example").onclick = () => ask({ type: "project-example" });
   $("#project-export").onclick = () => ask({ type: "project-export" });
   // The app picks the file with its own dialog. A browser reads it here.
-  $("#project-import").onclick = () => (inApp ? ask({ type: "project-import" }) : picker.click());
+  $("#project-import").onclick = () => picker.click();
   picker.onchange = async () => {
     const f = picker.files?.[0];
     picker.value = "";
@@ -2239,10 +2436,9 @@ const proj = (() => {
     show,
     // The File menu's commands, which are the panel's buttons.
     run(type) {
-      if (type === "project-import" && !inApp) return picker.click();
+      if (type === "project-import") return picker.click();
       ask({ type });
     },
-    hello(m) { inApp = !!m.app; },
     set(m) {
       current = m.current;
       all = m.projects ?? [];
@@ -2265,49 +2461,6 @@ const proj = (() => {
   };
 })();
 
-// ---------- updates ----------
-//
-// The server checks for a new release (update.ts). The version in the header
-// checks again when clicked, and a button appears when there is something to
-// update to.
-
-const upd = (() => {
-  const btn = $("#update-btn"), ver = $("#version");
-  let s = null, asked = false;
-  ver.onclick = () => { asked = true; send({ type: "update-check" }); };
-  btn.onclick = () => {
-    if (!s) return;
-    if (s.detail && s.state === "available" && s.mode === "source") return toast(s.detail, 9000);
-    notes.push();
-    check();
-    send({ type: "update-apply" });
-  };
-  return {
-    set(m) {
-      s = m;
-      ver.textContent = `v${m.version}`;
-      ver.title = m.mode === "off" ? `catpad ${m.version}. Update checks are off.` : m.state === "failed" ? m.error : m.state === "current" ? `catpad ${m.version} is the latest release. Click to check again.` : "Click to check for a newer catpad.";
-      ver.disabled = m.mode === "off";
-      const label = {
-        available: `Update to v${m.latest}`,
-        downloading: m.progress != null ? `Downloading v${m.latest}: ${Math.round(m.progress)}%` : `Downloading v${m.latest}`,
-        ready: "Restarting into the update",
-        applying: m.mode === "app" ? "Restarting into the update" : "Updating",
-      }[m.state];
-      btn.hidden = !label;
-      btn.disabled = m.state !== "available";
-      if (label) btn.textContent = label;
-      btn.title = m.state === "available" ? (m.detail ?? `catpad ${m.latest} is out. Click to install it: the pad is saved, and catpad starts again.`) + (m.url ? `\n${m.url}` : "") : "";
-      if (m.note) toast(m.note, 9000);
-      else if (m.mode === "source" && m.state === "applying" && m.detail) toast(m.detail, 9000);
-      if (asked && (m.state === "current" || m.state === "failed")) {
-        asked = false;
-        toast(m.state === "current" ? `catpad ${m.version} is the latest release.` : m.error);
-      }
-    },
-  };
-})();
-
 // ---------- connect your agent ----------
 //
 // What runs the agent, chosen here: Claude Code, Codex, a local model server,
@@ -2320,12 +2473,9 @@ const upd = (() => {
 // Where the Functorial Agent's sign-up page is, until the agent is open.
 const FUNCTORIAL_SIGNUP = "https://agent.functorial.inc/";
 
-// Opens a page outside catpad. In the app's own window a link would replace
-// catpad itself, so the server has the system's browser open it (server.ts,
-// `open-url`). In a browser it is a new tab.
+// Opens a page outside catpad, in a new tab.
 function openExternal(url) {
-  if (new URLSearchParams(location.search).get("window") === "app") send({ type: "open-url", url });
-  else window.open(url, "_blank", "noopener");
+  window.open(url, "_blank", "noopener");
 }
 
 const connectAgent = (() => {
@@ -2565,43 +2715,29 @@ const connectAgent = (() => {
 //
 // What catpad needs on the machine (setup.ts on the server). When something is
 // missing, a bar says so above the pad, and "Set up…" lists each thing with
-// an Install button, or the command to run when it needs sudo. The app
-// installs what is missing by itself on its first start; either way the
-// server says what it is installing (`busy`), and its output comes back line
-// by line to every page.
+// the command that installs it.
 
 const setup = (() => {
-  const bar = $("#setup-bar"), dlg = $("#setup"), list = $("#setup-items"), logEl = $("#setup-log"), statusEl = $("#setup-status");
-  let items = [], busy = null, shown = false;
-  const status = (text, cls = "") => { statusEl.textContent = text; statusEl.className = cls; };
+  const bar = $("#setup-bar"), dlg = $("#setup"), list = $("#setup-items");
+  let items = [], shown = false;
 
   function render() {
     const missing = items.filter((it) => !it.ok && !it.optional);
     bar.hidden = !missing.length;
-    const now = busy && items.find((it) => it.id === busy);
-    $(".what", bar).textContent = now ? `Setting up catpad: installing ${now.name}…` : missing.length ? `catpad needs ${missing.map((it) => it.name).join(", ")} on this computer.` : "";
+    $(".what", bar).textContent = missing.length ? `catpad needs ${missing.map((it) => it.name).join(", ")} on this computer.` : "";
     list.replaceChildren(...items.map((it) => {
       const row = el("div", "req" + (it.ok ? " ok" : ""));
       const text = el("div", "text");
       text.append(el("span", "name", it.name), el("span", "why", it.why));
       row.append(el("span", "mark", it.ok ? "✓" : "○"), text);
       if (it.ok) row.append(el("span", "state", "installed"));
-      else if (it.auto) {
-        const b = el("button", "primary", busy === it.id ? "Installing…" : "Install");
-        b.type = "button";
-        b.disabled = !!busy;
-        b.title = it.auto;
-        b.onclick = () => {
-          send({ type: "setup-install", id: it.id });
-        };
-        row.append(b);
-      } else {
+      else {
         const cmd = el("code", null, it.manual);
         const copy = el("button", null, "Copy");
         copy.type = "button";
         copy.onclick = async () => { try { await navigator.clipboard.writeText(it.manual); copy.textContent = "Copied"; } catch { getSelection()?.selectAllChildren(cmd); copy.textContent = "Selected"; } };
         const manual = el("div", "manual");
-        manual.append(el("span", "note", it.optional ? "Optional, and it needs your password. In a terminal:" : "Needs your password. In a terminal:"), cmd, copy);
+        manual.append(el("span", "note", it.optional ? "Optional. In a terminal:" : "In a terminal:"), cmd, copy);
         text.append(manual);
         const again = el("button", null, "Check again");
         again.type = "button";
@@ -2619,31 +2755,17 @@ const setup = (() => {
   return {
     set(m) {
       items = m.items ?? [];
-      if (m.busy && m.busy !== busy) {
-        logEl.hidden = false;
-        logEl.textContent = "";
-        status(`Installing ${items.find((it) => it.id === m.busy)?.name ?? m.busy}…`);
-      }
-      if ("busy" in m) busy = m.busy;
-      if (m.done) status(m.error ?? `${items.find((it) => it.id === m.done)?.name ?? "It"} is installed.`, m.error ? "bad" : "good");
       render();
       // The first time something is missing, the dialog opens by itself: the pad cannot work without it.
       if (!bar.hidden && !shown && !dlg.open) { shown = true; dlg.showModal(); }
-    },
-    log(m) {
-      logEl.hidden = false;
-      logEl.textContent += m.line + "\n";
-      logEl.scrollTop = logEl.scrollHeight;
     },
   };
 })();
 
 // ---------- menus ----------
 //
-// The commands of the menus. In the macOS app they come from its menu bar
-// (src/main/index.ts) as `command` messages; everywhere else the page draws
-// File and AI menus of its own in the header. Either way they end up here,
-// and each does what the button for it does.
+// The commands of the menus the page draws in its header. Each does what the
+// button for it does.
 
 const COMMANDS = {
   "project-new": () => proj.run("project-new"),
@@ -2658,30 +2780,15 @@ const COMMANDS = {
   "quick-formalize": () => agent.ask(QUICK.formalize, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
   "quick-explore": () => agent.ask(QUICK.explore, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
   "quick-draw": () => agent.ask(QUICK.draw, { attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
+  "quick-learn": () => agent.learn({ attach: false }) || toast(agent.why() || "The agent cannot take a message now."),
   "notes-toggle": () => $("#collapse").click(),
-  "zoom-in": () => send({ type: "zoom", step: "in" }),
-  "zoom-out": () => send({ type: "zoom", step: "out" }),
-  "zoom-reset": () => send({ type: "zoom", step: "reset" }),
   "full-screen": () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.())?.catch?.(() => {}),
 };
 const runCommand = (name) => COMMANDS[name]?.();
 
-// Zoom is the window's page zoom: the app's (src/main/index.ts), or the
-// browser's own, which ⌘+ and ⌘− already drive. In the app's window the keys
-// come here when the menu bar does not take them (⌘+ with Shift, and Linux,
-// which has no menu bar), and go to the app.
-const IN_APP_WINDOW = new URLSearchParams(location.search).get("window") === "app";
+// Zoom is the browser's own: ⌘+ and ⌘− already drive it, and the menu says so.
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl+";
 COMMANDS["browser-zoom"] = () => toast(`The browser zooms the page: ${MOD}+ and ${MOD}− (and ${MOD}0 for actual size).`);
-if (IN_APP_WINDOW) {
-  document.addEventListener("keydown", (e) => {
-    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-    const step = e.key === "=" || e.key === "+" ? "in" : e.key === "-" || e.key === "_" ? "out" : e.key === "0" ? "reset" : null;
-    if (!step) return;
-    e.preventDefault();
-    send({ type: "zoom", step });
-  });
-}
 
 // ---------- find: ⌘F, or Ctrl+F, in the Lean ----------
 
@@ -2783,7 +2890,7 @@ const find = (() => {
     if (k === "f" && !e.shiftKey) {
       // In a browser, the browser's own find keeps the other fields (the notes, the message to the agent).
       const field = document.activeElement?.closest?.("input, textarea, [contenteditable]");
-      if (!IN_APP_WINDOW && field && !field.closest("#left")) return;
+      if (field && !field.closest("#left")) return;
       e.preventDefault();
       open();
     } else if (k === "g" && !bar.hidden) {
@@ -2798,23 +2905,145 @@ COMMANDS["find-next"] = () => find.step(1);
 COMMANDS["fold-all"] = () => editor.foldAll(true);
 COMMANDS["unfold-all"] = () => editor.foldAll(false);
 
-// The page's own menu bar: the same File and AI menus as the app's.
+// The page's own menu bar: File, AI and View.
+// Which commands can run now. The menus and the command menu show the rest greyed.
+const canRun = (name) =>
+  name.startsWith("quick-") ? agent.canAsk()
+  : name === "agent-stop" ? agent.busy()
+  : name.startsWith("project-") || name === "agent-new" ? !agent.busy()
+  : true;
+
+// ---------- the command menu: ⌘K, or Ctrl+K ----------
+
+// Everything catpad can be told to do, in one list with a field to narrow it
+// down: the agent, the editor's options, the projects, the view. A command
+// runs and the menu closes. An option is switched and the menu stays, so
+// several can be set in one go.
+const palette = (() => {
+  const dlg = $("#palette"), q = $("#palette-q"), list = $("#palette-list");
+  const opt = (label, name, note) => ({ label, note, option: name });
+  const GROUPS = [
+    ["AI Agent", [
+      { label: "AI Agent…", run: "agent-connect", note: "choose what runs it: Claude Code, Codex, a local model" },
+      { label: "Write to the Agent", do: () => { if ($("main").classList.contains("collapsed") || !$("#prompt").offsetParent) runCommand("notes-toggle"); $("#prompt").focus(); }, note: "go to the message box" },
+      { label: "Formalize the Notes", run: "quick-formalize" },
+      { label: "Explore the Notes", run: "quick-explore" },
+      { label: "Draw the Lean", run: "quick-draw" },
+      { label: "Learn from the Notes", run: "quick-learn" },
+      { label: "Stop the Agent", run: "agent-stop" },
+      { label: "New Conversation", run: "agent-new" },
+    ]],
+    ["Editor", [
+      opt("Word Wrap", "wrap", "long lines go on at the next row"),
+      opt("Line Numbers", "numbers"),
+      opt("Typeset Math in Comments", "math", "$…$ and $$…$$"),
+      opt("Messages at the End of Lines", "lens", "an error or a warning, next to its line"),
+      { label: "Find in the Lean…", run: "find", key: `${MOD}F` },
+      { label: "Fold All", run: "fold-all" },
+      { label: "Unfold All", run: "unfold-all" },
+    ]],
+    ["Project", [
+      { label: "New Project", run: "project-new" },
+      { label: "Open Example", run: "project-example" },
+      { label: "Import Project…", run: "project-import" },
+      { label: "Export Project…", run: "project-export" },
+      { label: "Projects…", run: "projects-open" },
+      { label: "History…", run: "history-open" },
+    ]],
+    ["View", [
+      { label: "Show or Hide the Notes", run: "notes-toggle" },
+      { label: "Full Screen", run: "full-screen" },
+    ]],
+  ];
+  let shown = [], at = 0, asked = -1e9;
+  const can = (it) => !it.run || canRun(it.run);
+  const paint = () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    shown = [];
+    list.replaceChildren();
+    for (const [group, items] of GROUPS) {
+      const hits = items.filter((it) => words.every((w) => `${group} ${it.label} ${it.note ?? ""}`.toLowerCase().includes(w)));
+      if (!hits.length) continue;
+      list.append(el("div", "group", group));
+      for (const it of hits) {
+        const b = el("button");
+        b.type = "button";
+        b.setAttribute("role", "option");
+        b.disabled = !can(it);
+        b.append(el("span", "check", it.option && editor.options[it.option] ? "✓" : ""), el("span", null, it.label));
+        if (it.note) b.append(el("span", "note", it.note));
+        if (it.key) b.append(el("span", "key", it.key));
+        const i = shown.push({ it, b }) - 1;
+        b.onmousemove = () => { if (at !== i) { at = i; mark(); } };
+        b.onclick = () => { at = i; pick(); };
+        list.append(b);
+      }
+    }
+    if (!shown.length) list.append(el("div", "none", "No command like that."));
+    at = Math.max(0, Math.min(at, shown.length - 1));
+    if (shown[at]?.b.disabled) step(1);
+    mark();
+  };
+  const mark = () => shown.forEach(({ b }, i) => {
+    b.classList.toggle("on", i === at);
+    b.setAttribute("aria-selected", String(i === at));
+    if (i === at) b.scrollIntoView({ block: "nearest" });
+  });
+  // To the next one that can run, around the ends.
+  const step = (d) => {
+    for (let n = 0, i = at; n < shown.length; n++) {
+      i = (i + d + shown.length) % shown.length;
+      if (!shown[i].b.disabled) { at = i; break; }
+    }
+    mark();
+  };
+  const pick = () => {
+    const it = shown[at]?.it;
+    if (!it || !can(it)) return;
+    if (it.option) { editor.option(it.option); paint(); q.focus(); return; }
+    close();
+    it.do ? it.do() : runCommand(it.run);
+  };
+  const close = () => { if (dlg.open) dlg.close(); };
+  const open = () => {
+    // In the macOS app the key comes one of two ways. While the page has the keyboard it comes here as a key,
+    // and the menu bar never hears of it. While it does not, the menu bar takes it and sends the command. Should
+    // one press ever come both ways, the second is the same press, and is dropped.
+    const now = performance.now();
+    if (now - asked < 300) return;
+    asked = now;
+    if (dlg.open) return close();
+    q.value = "";
+    at = 0;
+    dlg.showModal();
+    paint();
+    q.focus();
+  };
+  q.addEventListener("input", () => { at = 0; paint(); });
+  dlg.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); step(e.key === "ArrowDown" ? 1 : -1); }
+    else if (e.key === "Enter") { e.preventDefault(); pick(); }
+  });
+  // A click on the dimmed page around it closes it.
+  dlg.addEventListener("mousedown", (e) => { if (e.target === dlg) close(); });
+  document.addEventListener("keydown", (e) => {
+    const mac = MOD === "⌘";
+    if (!(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "k") return;
+    e.preventDefault();
+    open();
+  });
+  return { open };
+})();
+COMMANDS["palette"] = () => palette.open();
+
 const menubar = (() => {
   const bar = $("#menubar");
   const MENUS = [
     ["File", [["New Project", "project-new"], ["Open Example", "project-example"], ["Import Project…", "project-import"], ["Export Project…", "project-export"], null, ["Projects…", "projects-open"], ["History…", "history-open"]]],
-    ["AI", [["Connect Your Agent…", "agent-connect"], null, ["Formalize the Notes", "quick-formalize"], ["Explore the Notes", "quick-explore"], ["Draw the Lean", "quick-draw"], null, ["Stop the Agent", "agent-stop"], ["New Conversation", "agent-new"]]],
-    // In the app's window (Linux) zoom is the app's; in a browser it is the browser's own ⌘+ and ⌘−, said here so it can be found.
-    ["View", IN_APP_WINDOW
-      ? [["Zoom In", "zoom-in", "Ctrl+="], ["Zoom Out", "zoom-out", "Ctrl+−"], ["Actual Size", "zoom-reset", "Ctrl+0"], null, ["Show or Hide the Notes", "notes-toggle"], null, ["Find in the Lean…", "find", `${MOD}F`], ["Fold All", "fold-all"], ["Unfold All", "unfold-all"]]
-      : [["Zoom In", "browser-zoom", `${MOD}+`], ["Zoom Out", "browser-zoom", `${MOD}−`], ["Actual Size", "browser-zoom", `${MOD}0`], null, ["Show or Hide the Notes", "notes-toggle"], ["Full Screen", "full-screen"], null, ["Find in the Lean…", "find", `${MOD}F`], ["Fold All", "fold-all"], ["Unfold All", "unfold-all"]]],
+    ["AI", [["AI Agent…", "agent-connect"], null, ["Formalize the Notes", "quick-formalize"], ["Explore the Notes", "quick-explore"], ["Draw the Lean", "quick-draw"], ["Learn from the Notes", "quick-learn"], null, ["Stop the Agent", "agent-stop"], ["New Conversation", "agent-new"]]],
+    // Zoom is the browser's own ⌘+ and ⌘−, said here so it can be found.
+    ["View", [["Command Menu…", "palette", `${MOD}K`], null, ["Zoom In", "browser-zoom", `${MOD}+`], ["Zoom Out", "browser-zoom", `${MOD}−`], ["Actual Size", "browser-zoom", `${MOD}0`], null, ["Show or Hide the Notes", "notes-toggle"], ["Full Screen", "full-screen"], null, ["Find in the Lean…", "find", `${MOD}F`], ["Fold All", "fold-all"], ["Unfold All", "unfold-all"]]],
   ];
-  // Which commands can run now: the rest are shown, and greyed.
-  const can = (name) =>
-    name.startsWith("quick-") ? agent.canAsk()
-    : name === "agent-stop" ? agent.busy()
-    : name.startsWith("project-") || name === "agent-new" ? !agent.busy()
-    : true;
   let open = null;
   const close = () => { open?.pop.remove(); open?.btn.setAttribute("aria-expanded", "false"); open = null; };
   for (const [label, items] of MENUS) {
@@ -2834,7 +3063,7 @@ const menubar = (() => {
         if (it[2]) b.append(el("span", "key", it[2])); // the shortcut, as a menu shows it
         b.type = "button";
         b.setAttribute("role", "menuitem");
-        b.disabled = !can(it[1]);
+        b.disabled = !canRun(it[1]);
         b.onclick = () => { close(); runCommand(it[1]); };
         pop.append(b);
       }
@@ -2927,9 +3156,7 @@ let ws;
 const send = (m) => ws?.readyState === 1 && ws.send(JSON.stringify(m));
 
 function connect() {
-  // The desktop app's own window says so, to get its menu bar's commands (server.ts `command`).
-  const win = new URLSearchParams(location.search).get("window") === "app" ? "?window=app" : "";
-  ws = new WebSocket(`ws://${location.host}/ws${win}`);
+  ws = new WebSocket(`ws://${location.host}/ws`);
   ws.onopen = () => { link.send("OPEN"); agent.connected(true); };
   ws.onmessage = (e) => receive(JSON.parse(e.data));
   ws.onclose = () => { link.send("CLOSE"); sync.send("RESET"); agent.connected(false); setTimeout(connect, 1500); };
@@ -2974,10 +3201,8 @@ function receive(m) {
   if (m.type === "goal") return goal.show(m);
   if (m.type === "complete") return complete.show(m);
   // The agent's messages are about the conversation, not about one buffer: no seq.
-  if (m.type === "hello") { agent.hello(m); proj.hello(m); menubar.show(m.menus !== "native"); return showPad(m.pad.notes, m.pad.code); }
-  if (m.type === "command") return runCommand(m.name);
+  if (m.type === "hello") { $("#version").textContent = m.version ? `v${m.version}` : ""; agent.hello(m); menubar.show(true); return showPad(m.pad.notes, m.pad.code); }
   if (m.type === "setup") return setup.set(m);
-  if (m.type === "setup-log") return setup.log(m);
   if (m.type === "agent-info") return agent.setInfo(m.agent);
   if (m.type === "agent-probe") return connectAgent.onProbe(m);
   if (m.type === "agent-test") return connectAgent.onTest(m);
@@ -2986,7 +3211,6 @@ function receive(m) {
   if (m.type === "project") return openedProject(m);
   if (m.type === "project-note") return proj.say(m.text);
   if (m.type === "project-file") return proj.download(m.file, m.text);
-  if (m.type === "update") return upd.set(m);
   if (m.type === "agent") return agent.event(m.ev);
   if (m.type === "buffer") { focusNext = m.focus ?? null; return applyBuffer(m.code); }
   if (m.type === "draw-note") return drawNote(m.text);

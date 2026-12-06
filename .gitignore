@@ -5,8 +5,3 @@ node_modules/
 result
 .direnv/
 catpad.db*
-.hutch/
-.cottontail-tmp/
-build/
-artifacts/
-kits/

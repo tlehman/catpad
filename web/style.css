@@ -71,6 +71,22 @@ body.resizing iframe, body.resizing svg { pointer-events: none; }
 .code pre.marks { overflow: hidden; }
 .code pre.marks { color: transparent; }
 .code pre.hl { position: relative; pointer-events: none; min-height: 100%; }
+/* Word wrap (the command menu, ⌘K). The textarea and the copies of its text break their lines in the same places:
+   same font, same width, same padding. What the marks add at the end of a line is taken out of the flow, so it
+   cannot move the text after it to another row. The ruler is where the editor reads off how high each row is. */
+.editor.wrap .inner, .editor.wrap .code { min-width: 0; }
+/* The textarea is higher than the text that is seen, and moved to where its caret belongs (app.js, `align`). */
+.editor.wrap .code { overflow: clip; }
+.editor.wrap .code pre, .editor.wrap .code textarea, .code .ruler { white-space: pre-wrap; overflow-wrap: anywhere; }
+.editor.wrap .marks .lens, .editor.wrap .marks .more { position: absolute; }
+.code .ruler { position: absolute; inset: 0 0 auto 0; padding: 0 2em 0 12px; tab-size: 2; visibility: hidden; pointer-events: none; }
+.code .ruler div { min-height: var(--lh); }
+/* Without line numbers the gutter keeps its marks and its fold handles. */
+.editor.nonum .gutter { padding-left: .2em; }
+.editor.nonum .gutter span { font-size: 0; }
+.editor.nonum .gutter span::before { content: "·"; font-size: 13.5px; visibility: hidden; }
+.editor.nonum .gutter span.err::before, .editor.nonum .gutter span.warn::before { content: "●"; visibility: visible; font-size: 9px; vertical-align: 2px; }
+.editor.nonum .gutter i { font-size: 13.5px; }
 .code textarea { position: absolute; inset: 0; width: 100%; height: 100%; resize: none; overflow: hidden; outline: none; background: transparent; color: transparent; caret-color: var(--ink); }
 .code textarea::selection { background: #7aa7ff55; }
 .bands div, .flashes div { position: absolute; left: 0; right: 0; height: var(--lh); }
@@ -97,9 +113,12 @@ body.resizing iframe, body.resizing svg { pointer-events: none; }
 .marks .lens.lwarn { color: var(--warn); background: var(--warn-soft); }
 .hl .kw { color: var(--kw); } .hl .com { color: var(--com); font-style: italic; } .hl .str { color: var(--str); }
 .hl .num { color: var(--num); } .hl .dsl { color: var(--dsl); font-weight: 600; }
-/* Math in a comment. Its source keeps its place in the text and turns transparent, and the formula is drawn in the
-   same box, in the layer under this one. `raw` is source that shows: the caret is in it, or KaTeX could not read it. */
+/* Math in a comment. Its source turns transparent, and the formula is drawn in its box, in the layer under this one. `raw` is source that shows: the caret is on its line, or KaTeX could not read it. */
 .hl .tex { color: transparent; }
+/* Where a line starts: read by the editor, takes up nothing. Upright in every line, so all of them measure alike. */
+.hl i.ln { font-style: normal; font-weight: 400; }
+/* An inline formula's source, squeezed to the width of the formula, in both copies of the text. One line high, so it cannot change the line's box. */
+.code pre .tex.fit { display: inline-block; vertical-align: top; height: var(--lh); overflow: hidden; }
 .hl .tex.raw { color: var(--ink); font-style: normal; }
 .hl .tex.bad { text-decoration: underline dotted var(--bad); text-underline-offset: 3px; }
 .math { overflow: hidden; user-select: none; color: var(--ink); }
@@ -152,7 +171,9 @@ svg .sel { color: var(--accent); }
 /* The state Lean found an item in is its colour, selected or not: unbound and
    undecided in amber, what does not fit in red. Selection shows as weight. */
 svg .s-hole { color: var(--warn); }
-svg .s-open { color: var(--open); }
+svg .s-open, svg .s-loose { color: var(--open); }
+/* The arrows a selected ⟳ is an equation between. */
+svg .path { color: var(--cur); }
 svg .s-mismatch, svg .s-error { color: var(--bad); }
 svg path.sel[fill="none"]:not(.hit), svg path.hov[fill="none"]:not(.hit) { stroke-width: .85; }
 svg path.target[fill="none"]:not(.hit) { stroke-width: 1.1; }
@@ -171,10 +192,10 @@ svg .halo.sel.cur, svg .halo.sel.hov { fill: var(--accent-soft); stroke: var(--a
 #inspector .hint { color: var(--dim); margin: 0; }
 #inspector .kind { display: inline-block; font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); border: 1px solid currentColor; border-radius: 4px; padding: 0 .4em; margin-right: .5em; }
 #inspector .kind.s-hole { color: var(--warn); }
-#inspector .kind.s-open { color: var(--open); }
+#inspector .kind.s-open, #inspector .kind.s-loose { color: var(--open); }
 #inspector .kind.s-mismatch, #inspector .kind.s-error { color: var(--bad); }
 #inspector .why { font-size: .85rem; margin: .35rem 0; padding: .3rem .55rem; border-left: 2px solid currentColor; border-radius: 0 4px 4px 0; white-space: pre-wrap; }
-#inspector .why.s-hole, #inspector .why.s-open { color: var(--warn); background: var(--warn-soft); }
+#inspector .why.s-hole, #inspector .why.s-open, #inspector .why.s-loose { color: var(--warn); background: var(--warn-soft); }
 #inspector .why.s-mismatch, #inspector .why.s-error { color: var(--bad); background: var(--bad-soft); }
 #inspector .fits { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem; margin: .35rem 0; }
 #inspector .fits .use { font: 12.5px var(--mono); color: var(--warn); border-color: currentColor; }
@@ -262,6 +283,8 @@ svg .halo.sel.cur, svg .halo.sel.hov { fill: var(--accent-soft); stroke: var(--a
 .turn.assistant ul, .turn.assistant ol { margin: 0 0 .5rem; padding-left: 1.3rem; }
 .turn.assistant pre { margin: 0 0 .5rem; padding: .45rem .6rem; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.45 var(--mono); overflow: auto; white-space: pre; }
 .turn.assistant code, .turn.user code { font: 12.5px var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 0 .2em; }
+.turn .tex .katex, .tip .tex .katex { font-size: 1.08em; }
+.turn .tex.display, .tip .tex.display { display: block; text-align: center; margin: .2rem 0; overflow-x: auto; overflow-y: hidden; }
 .turn.assistant h4 { margin: .2rem 0 .35rem; font-size: .9rem; }
 .turn.assistant.live > :last-child::after { content: "▍"; color: var(--cur); animation: breathe 1s step-end infinite; }
 .turn.error { color: var(--bad); font-size: .85rem; }
@@ -301,7 +324,6 @@ aside.panel { position: fixed; top: 2.7rem; z-index: 15; max-height: 80vh; displ
 /* ---- the header's version, update and project ---- */
 header #version { border: 0; padding: 0; font-size: .8rem; font-family: var(--mono); }
 header #project-btn { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-header #update-btn { font-size: .8rem; }
 .toast { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); z-index: 30; max-width: min(40rem, calc(100vw - 2rem)); padding: .45rem .8rem; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 24px #0000004d; font-size: .85rem; white-space: pre-wrap; }
 
 /* ---- the page's own menus (the browser, and Linux): File and AI ---- */
@@ -320,6 +342,21 @@ header #update-btn { font-size: .8rem; }
 #nobackend p { margin: 0 0 .5rem; }
 
 /* ---- connect your agent ---- */
+/* ---- the command menu: ⌘K, or Ctrl+K ---- */
+dialog#palette { width: min(34rem, calc(100vw - 2rem)); margin-top: 12vh; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--ink); box-shadow: 0 12px 48px #00000055; overflow: hidden; }
+dialog#palette::backdrop { background: #00000033; }
+#palette-q { display: block; width: 100%; font: inherit; font-size: .95rem; color: var(--ink); background: transparent; border: 0; border-bottom: 1px solid var(--line); padding: .7rem .9rem; outline: none; }
+#palette-list { max-height: min(24rem, 55vh); overflow: auto; padding: .3rem; display: flex; flex-direction: column; }
+#palette-list .group { padding: .45rem .6rem .15rem; font-size: .7rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+#palette-list button { display: flex; align-items: baseline; gap: .6rem; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--ink); padding: .35rem .6rem; font-size: .88rem; }
+#palette-list button .check { flex: none; width: 1em; color: var(--cur); }
+#palette-list button .note { color: var(--dim); font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#palette-list button .key { margin-left: auto; flex: none; color: var(--dim); font-size: .8rem; }
+#palette-list button:disabled { opacity: .45; }
+#palette-list button.on { background: var(--cur); color: #fff; }
+#palette-list button.on .check, #palette-list button.on .note, #palette-list button.on .key { color: inherit; opacity: .85; }
+#palette-list .none { padding: .6rem; color: var(--dim); font-size: .85rem; }
+
 dialog#connect { width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 3rem); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--ink); box-shadow: 0 12px 48px #00000066; }
 dialog#connect::backdrop { background: #0000004d; }
 #connect-form { display: flex; flex-direction: column; max-height: calc(100vh - 3rem); }
@@ -391,11 +428,7 @@ dialog#setup::backdrop { background: #0000004d; }
 #setup .manual { display: grid; grid-template-columns: 1fr auto; gap: .3rem .5rem; align-items: center; margin-top: .25rem; }
 #setup .manual .note { grid-column: 1 / -1; }
 #setup .manual code { font: 12.5px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; overflow-x: auto; white-space: nowrap; user-select: all; }
-#setup-log { margin: .7rem 1.1rem 0; max-height: 12rem; overflow: auto; padding: .5rem .6rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 11.5px/1.45 var(--mono); color: var(--dim); white-space: pre-wrap; }
 #setup .foot { display: flex; align-items: center; gap: .5rem; padding: .7rem 1.1rem .9rem; margin-top: .7rem; border-top: 1px solid var(--line); }
-#setup-status { font-size: .85rem; color: var(--dim); }
-#setup-status.good { color: var(--good); }
-#setup-status.bad { color: var(--bad); }
 
 /* ---- projects ---- */
 #projects { left: .9rem; width: min(26rem, calc(100vw - 1.8rem)); }

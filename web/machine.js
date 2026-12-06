@@ -6,7 +6,7 @@
 // with `machine` below, by name, with the moves it allows. Nothing is in a
 // state that has no name.
 //
-//   an item of a diagram      ok | open | hole | mismatch | error     (lean/Prelude.lean decides)
+//   an item of a diagram      ok | loose | open | hole | mismatch | error   (lean/Prelude.lean decides)
 //   a diagram                 empty | checked | sketch | clash         (diagramState, from its items)
 //   Lean, the process         stopped | starting | ready | failed      (server.ts)
 //   Lean, the document        closed | elaborating | elaborated        (server.ts)
@@ -50,6 +50,9 @@ export function machine(name, initial, table, onChange) {
 // Decided by Lean, in the `diagram` command (lean/Prelude.lean), one per item:
 //
 //   ok        bound to a term, and the term fits where it is drawn
+//   loose     bound, and it fits, but what the picture says with it is not proved:
+//             an arrow whose composition Lean could not prove the category
+//             laws for, a commuting cell whose proof is not about the arrows drawn
 //   open      bound, nothing contradicts it, but an end of it is not bound yet
 //   hole      drawn, with no term yet
 //   mismatch  bound to a term that elaborates and does not fit
@@ -58,15 +61,15 @@ export function machine(name, initial, table, onChange) {
 // The moves between them are edits, from either side: binding a hole in the
 // Lean or in the diagram's inspector, drawing a new hole, changing a
 // definition above. Lean alone says which state an edit lands in.
-export const ITEM_STATES = ["ok", "open", "hole", "mismatch", "error"];
+export const ITEM_STATES = ["ok", "loose", "open", "hole", "mismatch", "error"];
 
 // A check stored before items had states has only `ok`.
 export const stateOf = (it) => it?.state ?? (it?.ok === false ? "mismatch" : "ok");
 
-export const STATE_WORD = { ok: "checked", open: "open", hole: "unbound", mismatch: "does not fit", error: "error" };
+export const STATE_WORD = { ok: "checked", loose: "unproved", open: "open", hole: "unbound", mismatch: "does not fit", error: "error" };
 
 export function tally(items) {
-  const t = { ok: 0, open: 0, hole: 0, mismatch: 0, error: 0 };
+  const t = { ok: 0, loose: 0, open: 0, hole: 0, mismatch: 0, error: 0 };
   for (const it of items) t[stateOf(it)]++;
   return t;
 }
@@ -75,13 +78,13 @@ export function tally(items) {
 //
 //   empty    nothing drawn yet
 //   checked  every item is ok: the picture is a theorem's
-//   sketch   some items are holes or open, and nothing contradicts anything
+//   sketch   some items are holes, open or loose, and nothing contradicts anything
 //   clash    at least one item is a mismatch or an error
 export function diagramState(items) {
   if (!items.length) return "empty";
   const t = tally(items);
   if (t.mismatch || t.error) return "clash";
-  if (t.hole || t.open) return "sketch";
+  if (t.hole || t.open || t.loose) return "sketch";
   return "checked";
 }
 
