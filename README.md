@@ -189,6 +189,52 @@ When an object is a hole and a bound arrow ends at it, the inspector says what t
 
 "Ask the agent" on a diagram that is not checked, or on one item in the inspector, hands the drawing over. The request is `agent/resolve.md`, filled in with the diagram's source, every item's line and state, what the arrows say about the holes, and what you drew since the agent's last turn. It tells the agent that the drawing is the specification: it may add or change the `:= term` of items that do not check and the Lean above the diagram, and it may not move, rename, re-route or delete what you drew. If what you drew cannot be true, it says so and leaves the hole. Edit that file to change the request.
 
+## Templates and the router
+
+A template is a canned request: `agent/templates/<name>.md`, a small frontmatter and the body that is sent to the agent. There are seven: **formalize**, **explore**, **draw** (the three quick actions of the page, with room for what you typed), **fix** (repair what Lean reports), **prove** (fill a `sorry`, finish a proof), **ask** (answer a question, without editing unless asked) and **learn** (the lesson of `agent/learn.md`, with what you typed as the topic).
+
+```
+---
+name: fix
+label: Fix
+key: x
+hint: Repair what Lean reports as errors
+when: fix the errors Lean reports, or make the code compile
+---
+...the request. {{input}} is what the user typed.
+```
+
+`name`, `label`, `key` and `hint` are what a client shows. `when` is the text the router's model reads for this candidate. The files are read every time, so editing one changes the next request. A template with no `{{input}}` gets nothing of what was typed; an empty input takes the `<typed>` block out.
+
+**The router** (`router.ts`) is for clients that want the right template to light up while you type, as a native app does. It asks a small local decision model, [Jev](https://github.com/feder-cr/jev) (jevos-v4, 0.9B, MIT), one yes/no question per template about the text, with what the editor knows in front (does Lean report errors, is there a diagram, a `sorry`, a selection, are the notes empty). The answers are combined with that state: `fix` cannot win when Lean reports no errors, `prove` needs a `sorry` or an error, `draw` is likelier when there is no diagram yet, and a text with no question in it is less likely an `ask`. When nothing is confident enough, the best is `null`: send a plain message.
+
+The wire (WebSocket, as the page's):
+
+- `{type:"templates"}` answers `{type:"templates", items:[{name,label,key,hint}], router:{ready, model?, why?}}`, and is sent when a socket opens.
+- `{type:"route", id, text, selection?}` answers `{type:"route", id, ready:true, ms, picks:[{name,label,p}], best, confidence, tier?}` (`picks` sorted by `p`, summing to 1; `best` is a name or `null`), or `{..., ready:false, why}`. Only the asker is told. An older text that a newer one overtook is not answered. With `only: [names]` the ranking is among those templates, and `of: "..."` is echoed in the answer and keeps its own "newest text": the native app sends the paragraph being typed in the notes with `of: "notes"` and `only` the four requests that have a button under the notes.
+- `{type:"agent", text, template?, selection?}` with a `template` sends that template's request with `text` as its input, and the conversation shows `[Label] text`. An unknown name is an error to the sender. `learn` goes through the `learn` flow with `text` as the topic.
+- `POST /api/route` with `{"text": "...", "only"?: [...]}` gives the same JSON, for `curl` (local only, like `/mcp`).
+
+Setup: with `llama-server` (llama.cpp) on `PATH`, catpad starts it itself the first time something is typed (`-hf feder-cr/jev:Q4_K_M`, on a free port of 127.0.0.1, 8 slots; the first start downloads the model, about 620 MB) and stops it when it exits. To use one you started, set `CATPAD_JEV_URL`; give it `-np 8` or more, because the templates are asked in parallel and each one has a slot of its own (with `-np 2` a ranking takes twice as long). Without either, the router says why and how to fix it, and nothing else changes.
+
+| | |
+|---|---|
+| `CATPAD_JEV_URL` | A llama-server that serves the Jev model. |
+| `CATPAD_JEV=0` | No router. |
+| `CATPAD_JEV_MODEL` | The `-hf` repo (and quant) to start. Default `feder-cr/jev:Q4_K_M`. |
+| `CATPAD_JEV_TIER=1` | Experimental. Also report a `tier` (`fast`, `standard` or `deep`) for how much thinking the request needs. It only reports. Its judgments are weak (see `bench/`). |
+
+Add a template: write `agent/templates/<name>.md` with the frontmatter above. Put `examples:` there too if you like (they are not shown to the model by default, they are for you). Then run the benchmark, because a new `when` text changes what the others win.
+
+The benchmark: `bench/cases.ts` has labelled texts (pastes, half-typed requests, questions, error messages, topics, other languages, junk), each with the template that should win or `none`, and the editor's state. Two fifths of it is held out: tune on `dev`, look at `test` once.
+
+```sh
+CATPAD_JEV_URL=http://127.0.0.1:8017 bun bench/route.ts                 # dev: accuracy, per template, confusion, prefixes
+CATPAD_JEV_URL=http://127.0.0.1:8017 bun bench/route.ts --split test    # held out
+CATPAD_JEV_URL=... bun bench/route.ts --typing 1                        # latency per keystroke
+CATPAD_JEV_URL=... bun bench/route.ts --fit 1 --errors 1                # refit biases and threshold on dev, list its errors
+```
+
 ## Learning
 
 Formalize, Explore and Draw have the agent do the work. **Learn** has you do it. Write what you want to understand in the notes (a name like "the product of two sets", an identity, a paragraph out of a paper), or select part of the notes or the Lean, and press Learn.

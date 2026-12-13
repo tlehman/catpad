@@ -2,6 +2,26 @@
 
 Every release of catpad, newest first.
 
+## v0.4.1 (2026-12-13)
+
+The native app: folding, bigger text, zoom, and its icon.
+
+- Folding in the Lean buffer: a theorem, a def, a diagram, a namespace or section down to its `end`, and a comment of several lines. Hover the line numbers for the chevron, or use "Lean: Fold everything" and "Lean: Unfold everything" in ⌘K. Going to an error opens the fold it is in.
+- The text is one size bigger, in the window and in the code.
+- ⌘+ and ⌘− make all the text bigger or smaller, ⌘0 puts it back. The size is kept between runs.
+- The Dock shows catpad's icon instead of a blank executable's.
+- The dot beside "Agent is working" blinks, as the page's does.
+
+## v0.4.0 (2026-12-13)
+
+A native window, and prompt templates that pick themselves.
+
+- A native app (`app/`, Rust on GPUI): the notes and the agent, the Lean buffer and the diagrams in one window, on the same server and WebSocket as the page. Build it with `cargo build --release` in `app/`. See `app/README.md`.
+- Templates: seven canned requests in `agent/templates/*.md` (formalize, explore, draw, fix, prove, ask, learn). Edit a file to change its request.
+- The router (`router.ts`): a small local decision model, Jev, served by llama.cpp's `llama-server`, ranks what you type against the templates in about 50 ms. In the app's prompt the best template lights up and Enter sends with it.
+- The notes light their button: typing in the notes ranks the paragraph at the caret among Formalize, Explore, Draw and Learn, and the button that fits lights up.
+- `bench/`: the router's benchmark.
+
 ## v0.3.0 (2026-12-05)
 
 catpad now runs from source on macOS and Linux, and there are no packaged builds.

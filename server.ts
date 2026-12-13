@@ -55,6 +55,7 @@ import { delimiter, join } from "path";
 import { pathToFileURL } from "url";
 import { Agent, BACKENDS, probeAgents, readPrompt, readTemplate, settingsForPage, testChoice, TOOLS, TOOL_NAMES, type AgentChoice, type AgentEvent, type Selection, type ToolResult } from "./agent";
 import { applyOp, diagramHead, itemLine, resolveRequest, type Item, type Op, type Spec } from "./draw";
+import { fillTemplate, loadTemplates, route, routerStatus, startRouter, type RouteCtx } from "./router";
 import { History, type Check, type Kind } from "./history";
 import { DATA, PROJECTS, ROOT, VERSION } from "./paths";
 import { drawTools, leanSource, requirements } from "./setup";
@@ -222,7 +223,10 @@ function seatbeltProfile(readable: string[]): string {
   ].join("\n");
 }
 
-type Listener = (ev: { type: "progress"; version: number; line: number } | { type: "done"; version: number; ms: number; messages: Msg[]; failed?: boolean } | { type: "down" }) => void;
+type Listener = (ev: { type: "progress"; version: number; line: number } | { type: "partial"; version: number; ms: number; messages: Msg[] } | { type: "confirmed"; version: number } | { type: "done"; version: number; ms: number; messages: Msg[]; failed?: boolean } | { type: "down" }) => void;
+
+// When the message that led to this check arrived (performance.now()); see `timings`.
+let tRecv = 0;
 
 // One `lean --server` and one document in it.
 class Lean {
@@ -252,6 +256,9 @@ class Lean {
   private took = 0;
   private text = "";
   private diagnostics: any[] = [];
+  // When (performance.now()) the stages of the current version happened, for `timings`.
+  barrier = false; // whether Lean has said it sent every diagnostic of the current version
+  stamp = { recv: 0, sent: 0, diag: 0, idle: 0, done: 0 };
   private doneTimer: Timer | undefined;
   private watchdog: Timer | undefined;
   error: string | null = null;
@@ -393,22 +400,39 @@ class Lean {
       this.write({ id: m.id, result: null }); // the server asking the client something (registerCapability, refresh)
     } else if (m.method === "textDocument/publishDiagnostics" && m.params.version === this.version) {
       this.diagnostics = m.params.diagnostics;
+      this.stamp.diag = performance.now();
+      if (DEBUG && this.barrier && this.finished) console.log(`lean: LATE diagnostics for v${this.version} after waitForDiagnostics`);
       if (this.finished) this.finish();
+      else this.listener({ type: "partial", version: this.version, ms: Date.now() - this.sentAt, messages: this.mapped() });
     } else if (m.method === "$/lean/fileProgress" && m.params.textDocument.version === this.version) {
       const processing: any[] = m.params.processing;
       clearTimeout(this.doneTimer);
       if (processing.length) {
         this.doc.send("MORE");
+        this.stamp.idle = 0;
+        this.barrier = false;
         this.listener({ type: "progress", version: this.version, line: Math.max(0, Math.min(...processing.map((p) => p.range.start.line)) - 1) });
       } else {
         // Nothing left to elaborate. The last diagnostics can trail this by a moment.
+        this.stamp.idle = performance.now();
         this.doneTimer = setTimeout(() => { if (this.doc.send("DONE")) this.finish(); }, 40);
+        // Lean can say when it has sent the last diagnostic of this version
+        // (waitForDiagnostics, about 75 ms after the progress ends: later than the timer,
+        // so it does not end the check, but it lets a waiter stop waiting for more).
+        const v = this.version, idleAt = this.stamp.idle;
+        this.request("textDocument/waitForDiagnostics", { uri: this.uri, version: v }).then((r) => {
+          if (DEBUG) console.log(`lean: waitForDiagnostics v${v} ${r == null ? "failed" : "answered"} ${Math.round(performance.now() - idleAt)} ms after idle`);
+          if (r == null || v !== this.version || idleAt !== this.stamp.idle) return;
+          this.barrier = true;
+          this.listener({ type: "confirmed", version: v });
+        });
       }
     }
   }
 
-  private finish() {
-    const messages: Msg[] = this.diagnostics
+  // The diagnostics Lean has sent for this version, as the page and the agent have them.
+  private mapped(): Msg[] {
+    return this.diagnostics
       .filter((d) => d.severity !== 4)
       .map((d) => ({
         severity: d.severity === 1 ? "error" : d.severity === 2 ? "warning" : "information",
@@ -417,8 +441,13 @@ class Lean {
         endLine: Math.max(0, d.range.end.line - 1), endCh: d.range.end.line < 1 ? 0 : d.range.end.character,
       }))
       .sort((a, b) => a.line! - b.line! || a.ch! - b.ch!);
+  }
+
+  private finish() {
+    const messages = this.mapped();
     clearTimeout(this.watchdog);
     this.took ||= Date.now() - this.sentAt;
+    this.stamp.done = performance.now();
     if (DEBUG) console.log(`lean: v${this.version} done, ${this.took} ms, ${messages.length} messages`);
     this.listener({ type: "done", version: this.version, ms: this.took, messages });
   }
@@ -437,6 +466,8 @@ class Lean {
     this.version++;
     if (DEBUG) console.log(`lean: sending v${this.version + 0}: ${text.length} chars, ${text.split("\n").length} lines, document ${this.doc.state}, uri=${this.uri}`);
     this.sentAt = Date.now();
+    this.barrier = false;
+    this.stamp = { recv: tRecv || performance.now(), sent: performance.now(), diag: 0, idle: 0, done: 0 };
     const first = this.doc.is("closed");
     this.doc.send("SEND");
     this.diagnostics = [];
@@ -638,17 +669,26 @@ export function tagSvg(svg: string, key: string): string {
     .replace(/(<svg\b[^>]*?)\swidth="([\d.]+)pt" height="([\d.]+)pt"/, '$1 data-w="$2" data-h="$3"');
 }
 
-type Rendered = { svg?: string; error?: string };
+// `t` says what the render cost: where the picture came from (a render
+// already running or done in this process, the disk cache, or TeX), and the
+// milliseconds of each step. Sent on the `svg` message.
+// A "mem" picture is one an earlier look at this text started (see "partial"):
+// `inflight` says it had not finished when this check asked, and `waited` is
+// how long this check then waited; `tex`, `cairo`, `post`, `ms` are its own cost.
+// `at` is when it finished (performance.now()).
+type RenderTimes = { cache: "mem" | "disk" | "miss"; tex?: number; cairo?: number; post?: number; ms?: number; at?: number; waited?: number; inflight?: boolean };
+type Rendered = { svg?: string; error?: string; t?: RenderTimes };
 const rendering = new Map<string, Promise<Rendered>>();
 
 function render(src: string): Promise<Rendered> {
   const key = "d" + sha(src);
+  const t0 = performance.now();
   let p = rendering.get(key);
-  if (p) return p;
+  if (p) return p.then((r) => ({ ...r, t: { ...r.t, cache: "mem" as const, waited: Math.round(performance.now() - t0), inflight: (r.t?.at ?? 0) > t0 } }));
   p = (async () => {
     const dir = join(CACHE, "tex", key);
     const out = join(dir, "d.tagged.svg");
-    if (existsSync(out)) return { svg: readFileSync(out, "utf8") };
+    if (existsSync(out)) return { svg: readFileSync(out, "utf8"), t: { cache: "disk" as const, ms: Math.round(performance.now() - t0), at: performance.now() } };
     const tools = drawTools();
     if (!tools) return { error: "tectonic and pdftocairo (poppler) draw the diagrams, and they are not on PATH." };
     const env = process.env;
@@ -660,16 +700,21 @@ function render(src: string): Promise<Rendered> {
       return { ok: (await tex.exited) === 0, log };
     };
     // tectonic fetches the TeX files it has not seen yet, the first time.
+    const tTex = performance.now();
     const tex = await run();
+    const texMs = Math.round(performance.now() - tTex);
     if (!tex.ok) {
       const lines = tex.log.split("\n").filter((l) => /^error|^!|^l\.\d+/.test(l));
       return { error: (lines.length ? lines : tex.log.trim().split("\n").slice(-6)).join("\n") };
     }
+    const tCairo = performance.now();
     const cairo = spawn([tools.pdftocairo, "-svg", "d.pdf", "d.svg"], { cwd: dir, env, stdout: "ignore", stderr: "pipe" });
     if ((await cairo.exited) !== 0) return { error: await new Response(cairo.stderr).text() };
+    const tPost = performance.now();
     const svg = tagSvg(readFileSync(join(dir, "d.svg"), "utf8"), key);
     writeFileSync(out, svg);
-    return { svg };
+    const now = performance.now();
+    return { svg, t: { cache: "miss" as const, tex: texMs, cairo: Math.round(tPost - tCairo), post: Math.round(now - tPost), ms: Math.round(now - t0), at: now } };
   })().catch((e) => ({ error: String(e?.message ?? e) }));
   rendering.set(key, p);
   p.then((r) => { if (r.error) rendering.delete(key); });
@@ -701,6 +746,7 @@ interface Checked {
   sources: string[];
   renders: Promise<Rendered>[];
   rendered: (Rendered | undefined)[]; // `renders`, as each one arrives
+  tikz: number; // ms spent turning the diagrams' JSON into TikZ
 }
 
 const pad = {
@@ -801,11 +847,13 @@ function digest(ev: { version: number; ms: number; messages: Msg[]; failed?: boo
     } catch {}
     return false;
   });
+  const tT = performance.now();
   const sources = specs.map(tikz);
+  const tikzMs = performance.now() - tT;
   const renders = sources.map(render);
   const rendered: (Rendered | undefined)[] = sources.map(() => undefined);
-  renders.forEach((p, i) => p.then((r) => { rendered[i] = r; }));
-  return { version: ev.version, code, ms: ev.ms, failed: !!ev.failed, messages, specs, sources, renders, rendered };
+  renders.forEach((p, i) => p.then((r) => { rendered[i] = { svg: r.svg, error: r.error }; })); // not `t`: that is only for the `svg` message
+  return { version: ev.version, code, ms: ev.ms, failed: !!ev.failed, messages, specs, sources, renders, rendered, tikz: tikzMs };
 }
 
 // Waiting for a check to finish. Lean can report "done" more than once as
@@ -818,6 +866,7 @@ const waiters = new Set<Waiter>();
 
 function settle(w: Waiter) {
   clearTimeout(w.timer);
+  // 300 ms of quiet, unless Lean has said it has sent everything (waitForDiagnostics): then no more can come.
   w.timer = setTimeout(async () => {
     const c = pad.last;
     if (!c || c.version !== w.version) return;
@@ -829,7 +878,7 @@ function settle(w: Waiter) {
       return;
     }
     finishWaiter(w, { ok: true, checked: c });
-  }, SETTLE_MS);
+  }, lean.barrier && lean.version === w.version ? 0 : SETTLE_MS);
 }
 
 function finishWaiter(w: Waiter, o: Outcome) {
@@ -886,7 +935,24 @@ const broadcast = (m: object) => { const s = JSON.stringify(m); for (const ws of
 let owner: { ws: any; seq: number; version: number } | null = null;
 let lastProgress = 0;
 
+// Pages that asked for `lean-early` (`{type:"subscribe", early:true}`).
+const earlyClients = new WeakSet<object>();
+
 lean.listener = (ev) => {
+  if (ev.type === "partial") {
+    // Lean has part of its answer. Start the pictures of the diagrams it has
+    // already elaborated (a picture is a function of its TikZ, and is only
+    // *sent* with a finished check of the text that has it), and tell a page
+    // that asked, so it can show the diagnostics before the rest of the file is done.
+    const c = digest({ version: ev.version, ms: ev.ms, messages: ev.messages }, "");
+    if (owner && ev.version === owner.version && earlyClients.has(owner.ws))
+      owner.ws.send(JSON.stringify({ type: "lean-early", seq: owner.seq, ms: ev.ms, messages: c.messages }));
+    return;
+  }
+  if (ev.type === "confirmed") {
+    for (const w of waiters) if (w.version === ev.version) settle(w);
+    return;
+  }
   if (ev.type === "down") {
     // Lean went away (it ran out of memory, or was killed). Start another; the page asks again when it is up.
     console.error("lean: the language server exited, starting another");
@@ -909,10 +975,14 @@ lean.listener = (ev) => {
   for (const w of waiters) if (w.version === ev.version) settle(w);
   if (!owner || ev.version !== owner.version) return;
   const { ws, seq } = owner;
-  ws.send(JSON.stringify({ type: "lean", seq, ms: c.ms, failed: c.failed, messages: c.messages, diagrams: c.specs.map((s, i) => ({ ...s, key: "d" + sha(c.sources[i]), tikz: c.sources[i], unit: UNIT })) }));
+  const st = lean.stamp, now = performance.now(), r1 = (x: number) => Math.round(x * 10) / 10;
+  // Where the time went, in ms: `recv` (message in, text sent to Lean), `lean` (sent to the last diagnostic, then to the end of its progress, then the wait before "done"), `tikz`, and `total` (message in, this message out). Each picture's own cost is on its `svg` message.
+  const timings = { recv: r1(st.sent - st.recv), lean: r1(st.done - st.sent), leanDiag: st.diag ? r1(st.diag - st.sent) : null, leanIdle: st.idle ? r1(st.idle - st.sent) : null, tikz: r1(c.tikz), total: r1(now - st.recv) };
+  if (DEBUG) console.log("timings", JSON.stringify(timings));
+  ws.send(JSON.stringify({ type: "lean", seq, ms: c.ms, failed: c.failed, timings, messages: c.messages, diagrams: c.specs.map((s, i) => ({ ...s, key: "d" + sha(c.sources[i]), tikz: c.sources[i], unit: UNIT })) }));
   c.renders.forEach(async (p, index) => {
     const out = await p;
-    ws.send(JSON.stringify({ type: "svg", seq, index, key: "d" + sha(c.sources[index]), ...out }));
+    ws.send(JSON.stringify({ type: "svg", seq, index, key: "d" + sha(c.sources[index]), ...out, tAfter: Math.round(performance.now() - st.recv) }));
   });
 };
 
@@ -1190,12 +1260,15 @@ function resolve(d: number, k: number | null): string | null {
 // has selected, or the notes, or failing both what the buffer holds. The agent
 // builds Lean and diagrams that are unfinished on purpose, and Lean's errors
 // are the exercises. Returns why not, or null when the turn started.
-function learn(selection: Selection | null): string | null {
+function learn(selection: Selection | null, typed = ""): string | null {
   const one = (s: string) => s.replace(/\s+/g, " ").trim();
   const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
   const sel = selection?.text?.trim() ? selection : null;
   const notes = pad.notes.trim(), code = pad.code.trim();
-  const [topic, source, about] = sel
+  // `typed` is what the user wrote with the request (the router's template "learn"): it is the topic.
+  const [topic, source, about] = typed.trim()
+    ? [typed.trim(), "The topic is what the user typed with the request. The notes and the buffer are context.", `“${cut(one(typed), 60)}”`]
+    : sel
     ? [sel.text.trim(), `The topic is what the user had selected in the ${sel.from === "lean" ? "Lean buffer" : "notes"} when they pressed the button. The notes around it are context.`, `“${cut(one(sel.text), 60)}”`]
     : notes
       ? [pad.notes.trim(), "The topic is the notes, in full. They may be an expression, a question, a name, or a paragraph out of a paper: find the idea in them that is worth a lesson.", `“${cut(one(notes), 60)}”`]
@@ -1210,6 +1283,41 @@ function learn(selection: Selection | null): string | null {
     .replace(/\{\{(\w+)\}\}/g, (all, key) => ({ topic, source, buffer } as Record<string, string>)[key] ?? all);
   if (!agent.busy) { clearTimeout(idle); record("edit"); }
   return agent.send(text, sel, `Learn: teach me ${about}, with exercises in the Lean and the diagrams left for me to finish.`);
+}
+
+// ---------- templates and the router (router.ts) ----------
+
+// What the router is told of the editor, cheaply: from the last finished check.
+function routeCtx(selection: boolean): RouteCtx {
+  const now = padCheck();
+  const c = now.state === "rendering" || now.state === "settled" ? now.checked : null;
+  return {
+    errors: c ? counts(c).errors > 0 : false,
+    diagrams: c ? c.specs.length > 0 : /^\s*diagram\b/m.test(pad.code),
+    sorry: /\bsorry\b/.test(pad.code),
+    selection,
+    notesEmpty: !pad.notes.trim(),
+  };
+}
+// A `route` may name some of the templates (`only`) and say what it is about (`of`, echoed in the answer):
+// the notes are ranked among their own buttons, apart from the prompt.
+function routeOpts(m: any): { only?: string[]; of?: string } {
+  const only = Array.isArray(m?.only) ? m.only.filter((x: unknown) => typeof x === "string").slice(0, 32) : null;
+  return { ...(only?.length ? { only } : {}), ...(typeof m?.of === "string" && m.of ? { of: m.of.slice(0, 32) } : {}) };
+}
+const wsIds = new WeakMap<object, number>();
+let wsSeq = 0;
+const templatesNow = () => ({ type: "templates", items: loadTemplates().map(({ name, label, key, hint }) => ({ name, label, key, hint })), router: routerStatus() });
+// The Jev model starts with the server, not with the first keystroke; the pages hear when it is ready.
+startRouter(() => broadcast(templatesNow()));
+
+// A message with a template: the template's request, with what was typed filled in. Returns why not, or null when the turn started.
+function sendTemplate(name: string, text: string, selection: Selection | null): string | null {
+  const t = loadTemplates().find((x) => x.name === name);
+  if (!t) return `There is no template "${name}". The templates are: ${loadTemplates().map((x) => x.name).join(", ") || "none"}.`;
+  if (t.name === "learn") return learn(selection, text);
+  if (!agent.busy) { clearTimeout(idle); record("edit"); }
+  return agent.send(fillTemplate(t, { input: text.trim() }), selection, `[${t.label}] ${text.trim()}`.trim());
 }
 
 // Puts the pad back to a commit: notes, buffer, conversation and diagrams
@@ -1432,6 +1540,17 @@ Bun.serve({
       server.timeout(req, 0); // a tool call waits for Lean, which can take a minute
       return mcp(req);
     }
+    if (url.pathname === "/api/route") {
+      // For benchmarking with curl: POST {"text": "..."}. Local only, like /mcp.
+      if (req.headers.get("origin") != null) return new Response("forbidden: browser requests are not accepted", { status: 403 });
+      const host = req.headers.get("host");
+      if (host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`) return new Response("forbidden: bad Host", { status: 403 });
+      if (req.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
+      let body: any = {};
+      try { body = await req.json(); } catch {}
+      const r = await route(typeof body.text === "string" ? body.text : "", routeCtx(typeof body.selection?.text === "string" && !!body.selection.text.trim()), { only: routeOpts(body).only });
+      return Response.json("stale" in r ? { ready: false, why: "superseded" } : r);
+    }
     if (url.pathname === "/api/status") return Response.json({ ready: lean.ready, error: lean.error, note: leanNote, leanDir: leanWhere(), sandbox: SANDBOX, agent: agent.info, version: VERSION });
     const path = url.pathname === "/" ? "/web/index.html" : url.pathname.startsWith("/examples/") ? url.pathname : "/web" + url.pathname;
     if (path.includes("..")) return new Response("no", { status: 400 });
@@ -1451,6 +1570,7 @@ Bun.serve({
       ws.send(JSON.stringify(projectNow()));
       ws.send(JSON.stringify(historyNow()));
       ws.send(JSON.stringify({ type: "setup", items: requirements() }));
+      ws.send(JSON.stringify(templatesNow()));
     },
     close(ws) {
       sockets.delete(ws);
@@ -1465,6 +1585,7 @@ Bun.serve({
       // left, and must not land in this one.
       if ((m.type === "check" || m.type === "notes" || m.type === "draw") && m.project != null && m.project !== project.id) return;
       if (m.type === "check" && typeof m.code === "string") {
+        tRecv = performance.now();
         setCode(m.code, "user");
         try {
           // Set before the text is sent: Lean can answer before `check` returns.
@@ -1474,6 +1595,8 @@ Bun.serve({
         } catch (e: any) {
           ws.send(JSON.stringify({ type: "lean", seq: m.seq, ms: 0, failed: true, messages: [{ severity: "error", text: String(e.message ?? e), line: 0, ch: 0 }], diagrams: [] }));
         }
+      } else if (m.type === "subscribe") {
+        if (m.early) earlyClients.add(ws); else earlyClients.delete(ws);
       } else if (m.type === "hover" && pos()) {
         ws.send(JSON.stringify({ type: "hover", id: m.id, hover: await lean.hover(pos()!) }));
       } else if (m.type === "goal" && pos()) {
@@ -1488,8 +1611,16 @@ Bun.serve({
         const sel = m.selection && (m.selection.from === "notes" || m.selection.from === "lean") && typeof m.selection.text === "string" ? (m.selection as Selection) : null;
         // The user's own edits are a commit of their own, apart from what the agent is about to do.
         if (!agent.busy && m.text.trim()) { clearTimeout(idle); record("edit"); }
-        const err = agent.send(m.text, sel);
+        const err = typeof m.template === "string" ? sendTemplate(m.template, m.text, sel) : agent.send(m.text, sel);
         if (err) ws.send(JSON.stringify({ type: "agent", ev: { kind: "error", text: err } }));
+      } else if (m.type === "templates") {
+        ws.send(JSON.stringify(templatesNow()));
+      } else if (m.type === "route" && typeof m.text === "string") {
+        // Only the newest text of a socket matters, per thing it asks about (the prompt, the notes): an older one
+        // that is still being ranked is dropped without an answer.
+        const { only, of } = routeOpts(m);
+        const r = await route(m.text, routeCtx(typeof m.selection?.text === "string" && !!m.selection.text.trim()), { key: "ws" + (wsIds.get(ws) ?? wsIds.set(ws, ++wsSeq).get(ws)) + ":" + (of ?? ""), only });
+        if (!("stale" in r)) ws.send(JSON.stringify({ type: "route", id: m.id, ...(of ? { of } : {}), ...r }));
       } else if (m.type === "learn") {
         const sel = m.selection && (m.selection.from === "notes" || m.selection.from === "lean") && typeof m.selection.text === "string" ? (m.selection as Selection) : null;
         const err = learn(sel);
@@ -1512,7 +1643,7 @@ Bun.serve({
         const err = resolve(m.d, Number.isInteger(m.k) ? m.k : null);
         if (err) ws.send(JSON.stringify({ type: "draw-note", text: err }));
       } else if (m.type === "commit") {
-        const note = (text: string) => ws.send(JSON.stringify({ type: "history-note", text }));
+        const note = (text: string): void => { ws.send(JSON.stringify({ type: "history-note", text })); };
         if (agent.busy) return note("The agent is working. Its turn is committed when it ends.");
         const said = typeof m.message === "string" ? m.message.slice(0, 200).trim() : "";
         if (await save("manual", said)) return note("Committed.");

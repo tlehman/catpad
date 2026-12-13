@@ -434,7 +434,7 @@ function unknowns(s: Spec): string {
     if (h.kind !== "hom" || stateOf(h) !== "hole") continue;
     const a = objs.get(h.src!), b = objs.get(h.tgt!);
     if (a?.term == null || b?.term == null || stateOf(a) !== "ok" || stateOf(b) !== "ok") continue;
-    const twins = items.filter((x) => x !== h && x.kind === "hom" && x.term != null && x.dom === one(a.term) && x.cod === one(b.term)).map((x) => one(x.term!));
+    const twins = items.filter((x) => x !== h && x.kind === "hom" && x.term != null && x.dom === one(a.term!) && x.cod === one(b.term!)).map((x) => one(x.term!));
     out.push(`- arrow ${h.src} → ${h.tgt} (line ${h.item!.line + 1}): its type is known, ${one(a.term)} → ${one(b.term)}, and the map is not.${twins.length ? ` Other arrows of this diagram between the same two types are bound to ${[...new Set(twins)].map((x) => `\`${x}\``).join(", ")}: if it is one of those, the user most likely means that. If several maps would fit and say different things, that is a CHOICE.` : " If exactly one natural map exists, it is FORCED. If several would fit and say different things, that is a CHOICE."}`);
   }
   return out.length ? out.join("\n") : "(no unbound object and no unbound arrow between bound objects: what is open is a term to fix or a proof to find)";
