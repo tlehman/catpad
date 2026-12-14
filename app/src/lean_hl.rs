@@ -68,6 +68,16 @@ fn tokenize(text: &str) -> Vec<(Range<usize>, Kind)> {
         .collect()
 }
 
+/// The comments in `text`: `/- … -/` (docstrings too) and `-- …`.
+pub fn comments(text: &str) -> Vec<Range<usize>> {
+    tokenize(text).into_iter().filter(|(_, k)| *k == Kind::Comment).map(|(r, _)| r).collect()
+}
+
+/// The colour comments are drawn in.
+pub fn comment_color(pal: &Pal) -> u32 {
+    if pal.dark { 0x7d786d } else { 0x8a867c }
+}
+
 impl InputHighlighter for LeanHighlighter {
     fn language(&self) -> SharedString {
         "lean".into()
@@ -79,7 +89,8 @@ impl InputHighlighter for LeanHighlighter {
 
     fn styles(&self, range: &Range<usize>, _: &dyn HighlightStyleResolver) -> Vec<(Range<usize>, HighlightStyle)> {
         let pal = if self.dark.get() { Pal::DARK } else { Pal::LIGHT };
-        let (com, str_, num, dsl) = if pal.dark { (0x7d786d, 0x8fd3a5, 0xe0a070, 0xff8a5c) } else { (0x8a867c, 0x2a7a4b, 0xa0522d, 0xb4441b) };
+        let com = comment_color(&pal);
+        let (str_, num, dsl) = if pal.dark { (0x8fd3a5, 0xe0a070, 0xff8a5c) } else { (0x2a7a4b, 0xa0522d, 0xb4441b) };
         let mut out = Vec::new();
         let mut at = range.start;
         let start = self.spans.partition_point(|(r, _)| r.end <= range.start);

@@ -405,40 +405,84 @@ pub fn blocks(src: &str) -> Vec<Block> {
 pub enum Span {
     Code,
     Bold,
+    Italic,
+    BoldItalic,
 }
 
-/// Inline code spans and bold, with the markers taken out. Byte ranges of the returned text.
+/// Inline code spans, bold, and math (typeset, math.rs), with the markers taken out. Byte ranges
+/// of the returned text, in order and not overlapping. `\$` is a dollar.
 pub fn inline(s: &str) -> (String, Vec<(std::ops::Range<usize>, Span)>) {
     let mut text = String::with_capacity(s.len());
     let mut spans = Vec::new();
+    inline_into(s, false, &mut text, &mut spans);
+    (text, spans)
+}
+
+fn inline_into(s: &str, bold: bool, text: &mut String, spans: &mut Vec<(std::ops::Range<usize>, Span)>) {
+    let plain = |text: &mut String, spans: &mut Vec<(std::ops::Range<usize>, Span)>, t: &str| {
+        if t.is_empty() {
+            return;
+        }
+        let at = text.len();
+        text.push_str(&t.replace("\\$", "$"));
+        if bold {
+            spans.push((at..text.len(), Span::Bold));
+        }
+    };
     let mut rest = s;
     while !rest.is_empty() {
-        let code = rest.find('`');
-        let bold = rest.find("**");
-        let next = match (code, bold) {
-            (Some(c), Some(b)) => Some(if c < b { (c, Span::Code) } else { (b, Span::Bold) }),
-            (Some(c), None) => Some((c, Span::Code)),
-            (None, Some(b)) => Some((b, Span::Bold)),
-            (None, None) => None,
-        };
+        let code = rest.find('`').map(|i| (i, 0));
+        let strong = if bold { None } else { rest.find("**").map(|i| (i, 1)) };
+        let math = crate::math::find(rest).into_iter().next();
+        let next = [code, strong, math.as_ref().map(|m| (m.range.start, 2))].into_iter().flatten().min_by_key(|(i, k)| (*i, *k));
         let Some((at, kind)) = next else {
-            text.push_str(rest);
+            plain(text, spans, rest);
             break;
         };
-        let marker = if kind == Span::Code { "`" } else { "**" };
+        if kind == 2 {
+            let m = math.unwrap();
+            plain(text, spans, &rest[..at]);
+            let ts = crate::math::typeset(&rest[m.tex.clone()]);
+            let base = text.len();
+            text.push_str(&ts.text);
+            let mut upto = base;
+            for (r, st) in ts.styles {
+                let r = base + r.start..base + r.end;
+                if bold && r.start > upto {
+                    spans.push((upto..r.start, Span::Bold));
+                }
+                let span = match st {
+                    crate::math::Style::Italic if bold => Span::BoldItalic,
+                    crate::math::Style::Italic => Span::Italic,
+                    crate::math::Style::Bold => Span::Bold,
+                    crate::math::Style::BoldItalic => Span::BoldItalic,
+                };
+                upto = r.end;
+                spans.push((r, span));
+            }
+            if bold && text.len() > upto {
+                spans.push((upto..text.len(), Span::Bold));
+            }
+            rest = &rest[m.range.end..];
+            continue;
+        }
+        let marker = if kind == 0 { "`" } else { "**" };
         let after = &rest[at + marker.len()..];
         let Some(end) = after.find(marker).filter(|e| *e > 0 && !after[..*e].contains('\n')) else {
-            text.push_str(&rest[..at + marker.len()]);
+            plain(text, spans, &rest[..at + marker.len()]);
             rest = after;
             continue;
         };
-        text.push_str(&rest[..at]);
-        let start = text.len();
-        text.push_str(&after[..end]);
-        spans.push((start..text.len(), kind));
+        plain(text, spans, &rest[..at]);
+        if kind == 0 {
+            let start = text.len();
+            text.push_str(&after[..end]);
+            spans.push((start..text.len(), Span::Code));
+        } else {
+            inline_into(&after[..end], true, text, spans);
+        }
         rest = &after[end + marker.len()..];
     }
-    (text, spans)
 }
 
 // ---------- fuzzy ----------

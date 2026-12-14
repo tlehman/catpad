@@ -9,6 +9,7 @@
 mod app;
 mod lean_hl;
 mod lsp;
+mod math;
 mod model;
 mod net;
 mod script;

@@ -305,6 +305,8 @@ pub struct Catpad {
     diagrams_focus: FocusHandle,
     waiters: SharedWaiters,
     hl_dark: Rc<std::cell::Cell<bool>>,
+    /// The math in the Lean comments, typeset, drawn over its source (render_middle).
+    comment_math: Rc<crate::math::InComments>,
 
     check_task: Option<Task<()>>,
     notes_task: Option<Task<()>>,
@@ -344,7 +346,7 @@ impl Catpad {
                 "Paste an expression in any notation: Unicode, LaTeX, plain ASCII.\n\n  (-1)^c F(a) F(b-c) + ... = 0\n  hom(F A, B) ≅ hom(A, G B)\n\nThen ask the agent to formalize it, look for structure in it, or draw it.",
             )
         });
-        let editor = cx.new(|cx| EditorState::new(window, cx).line_number(true).soft_wrap(false));
+        let editor = cx.new(|cx| EditorState::new(window, cx).line_number(true).soft_wrap(true));
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
@@ -439,6 +441,7 @@ impl Catpad {
             early: false,
             diagrams: vec![],
             pictures: HashMap::new(),
+            comment_math: Default::default(),
             goals: vec![],
             goal_id: 0,
             goal_task: None,
@@ -1790,6 +1793,10 @@ fn rich(raw: &str, pal: &Pal, mono: &SharedString) -> Div {
                 .child(c),
             Block::Heading(h) => div().font_weight(FontWeight::BOLD).child(inline_text(&h, pal, mono)),
             Block::Item(t) => div().flex().gap(px(6.)).child(div().text_color(pal.c(pal.dim)).child("•")).child(div().flex_1().min_w_0().child(inline_text(&t, pal, mono))),
+            // A paragraph that is one displayed formula stands on its own line, centred.
+            Block::Para(p) if crate::math::find(p.trim()).first().is_some_and(|m| m.display && m.range == (0..p.trim().len())) => {
+                div().flex().justify_center().py(px(2.)).child(inline_text(p.trim(), pal, mono))
+            }
             Block::Para(p) => div().child(inline_text(&p, pal, mono)),
         });
     }
@@ -1808,6 +1815,8 @@ fn inline_text(s: &str, pal: &Pal, _mono: &SharedString) -> StyledText {
                     ..Default::default()
                 },
                 Span::Bold => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
+                Span::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
+                Span::BoldItalic => HighlightStyle { font_weight: Some(FontWeight::BOLD), font_style: Some(FontStyle::Italic), ..Default::default() },
             };
             (r, style)
         })
@@ -1831,6 +1840,13 @@ impl Render for Catpad {
         }
         let pal = self.pal(cx);
         let mono: SharedString = cx.theme().mono_font_family.clone();
+        // The math in the comments, again whenever the buffer is not the one it was found in:
+        // an edit, the agent's change, a project opened (which sends no change event).
+        let code = self.editor.read(cx).value();
+        if self.comment_math.src.as_str() != code.as_ref() as &str {
+            let code = code.to_string();
+            self.comment_math = Rc::new(crate::math::InComments::of(&code, &crate::lean_hl::comments(&code)));
+        }
 
         div()
             .id("catpad")
@@ -2241,7 +2257,7 @@ impl Catpad {
                     .when(errors > 0, |d| d.child(pill(format!("{errors} error{}", if errors > 1 { "s" } else { "" }), pal.c(pal.bad), pal)))
                     .when(warnings > 0, |d| d.child(pill(format!("{warnings} warning{}", if warnings > 1 { "s" } else { "" }), pal.c(pal.warn), pal))),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).appearance(false).h_full()))
+            .child(div().flex_1().min_h_0().relative().child(Editor::new(&self.editor).appearance(false).h_full()).child(self.comment_math_layer(pal, mono, cx)))
             .when(!self.goals.is_empty(), |d| {
                 let mut g = div()
                     .id("goal")
@@ -2259,6 +2275,197 @@ impl Catpad {
                 d.child(g)
             })
             .when(!self.messages.is_empty(), |d| d.child(div().id("messages").max_h(px(200.)).overflow_y_scroll().border_t_1().border_color(pal.c(pal.line)).child(list)))
+    }
+
+    /// The math in the Lean comments, typeset over its source, as the page does it. Each row the
+    /// editor shows with a formula on it is drawn again from its first formula on: the formulas
+    /// typeset, the comment's text between and after them in the editor's own font, on the
+    /// panel's colour over the source. So the text closes up behind a formula, and the row ends
+    /// short, as text that wraps does. The editor wraps the source and this keeps its rows. A
+    /// line the selection touches shows its source, to be edited. The layer takes no clicks: a
+    /// click on a formula puts the caret in its source.
+    fn comment_math_layer(&self, pal: &Pal, mono: &SharedString, cx: &App) -> impl IntoElement {
+        let editor = self.editor.clone();
+        let math = self.comment_math.clone();
+        let bg = pal.c(pal.panel);
+        let color = pal.c(crate::lean_hl::comment_color(pal));
+        let ink = pal.c(pal.ink);
+        let code_bg = pal.a(pal.dim, 0x30);
+        let code_size = cx.theme().mono_font_size;
+        let mono = mono.clone();
+        let family: SharedString = if cfg!(target_os = "macos") { "STIX Two Text".into() } else { mono.clone() };
+        canvas(
+            move |_, window, cx| {
+                if math.items.is_empty() {
+                    return None;
+                }
+                let st = editor.read(cx);
+                let (Some(tb), Some(gutter)) = (st.text_bounds(), st.text_origin_offset()) else { return None };
+                if st.value().as_ref() as &str != math.src.as_str() {
+                    return None;
+                }
+                let clip = Bounds::from_corners(point(tb.origin.x + gutter, tb.origin.y), tb.bottom_right());
+                let sel = st.selected_range();
+                let selected = math.line_of(sel.start)..=math.line_of(sel.end);
+                let dm = st.display_map();
+                let src = math.src.as_str();
+                let run = |len: usize, family: &SharedString, weight: FontWeight, style: FontStyle| TextRun {
+                    len,
+                    font: Font { weight, style, ..font(family.clone()) },
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let code_run = |len: usize| TextRun {
+                    len,
+                    font: font(mono.clone()),
+                    color: ink,
+                    background_color: Some(code_bg),
+                    underline: None,
+                    strikethrough: None,
+                };
+                let at = |offset: usize| st.range_to_bounds(&(offset..offset));
+                let mut out = Vec::new();
+                for (line, items) in math.lines() {
+                    if selected.contains(&line) {
+                        continue;
+                    }
+                    let Some(rows) = dm.buffer_line_to_display_row_range(line) else { continue };
+                    let (line_start, line_end) = (math.starts[line], math.line_end(line));
+                    let mut row_starts: Vec<usize> = rows.clone().map(|r| dm.display_row_column_to_offset(r, 0).clamp(line_start, line_end)).collect();
+                    row_starts[0] = line_start;
+                    // A formula whose source runs over a wrap is drawn where it starts if it fits
+                    // there, and otherwise at the start of the next row, as a word that does not fit.
+                    let math_size = code_size * 1.15;
+                    let mut moved: Vec<usize> = Vec::new();
+                    for (k, &rs) in row_starts.iter().enumerate() {
+                        let re = row_starts.get(k + 1).copied().unwrap_or(line_end);
+                        for i in items.clone() {
+                            let it = &math.items[i];
+                            if it.range.start >= rs && it.range.start < re && it.range.end > re {
+                                let t: SharedString = it.ts.text.clone().into();
+                                let w = if it.code {
+                                    window.text_system().shape_line(t.clone(), code_size, &[code_run(t.len())], None).width
+                                } else {
+                                    window.text_system().shape_line(t.clone(), math_size, &[run(t.len(), &family, FontWeight::NORMAL, FontStyle::Italic)], None).width
+                                };
+                                if at(it.range.start).is_some_and(|b| b.origin.x + w > clip.right()) {
+                                    moved.push(i);
+                                }
+                            }
+                        }
+                    }
+                    for (k, &rs) in row_starts.iter().enumerate() {
+                        let re = row_starts.get(k + 1).copied().unwrap_or(line_end);
+                        let here: Vec<(usize, &crate::math::Placed)> = items.clone().map(|i| (i, &math.items[i])).filter(|(_, it)| it.range.start < re && it.range.end > rs).collect();
+                        let Some((_, first)) = here.first() else { continue };
+                        let from = first.range.start.max(rs);
+                        let upto = re.min(here.last().map(|(_, it)| it.comment_end).unwrap_or(re));
+                        // The row's top and the x where `from` is. A row that starts inside a
+                        // formula begins at a wrap, which counts as the next row's start: check.
+                        let Some(b0) = at(from) else { continue };
+                        if from == rs && k > 0 {
+                            let next = src[rs..].chars().next().map_or(rs, |c| rs + c.len_utf8());
+                            if at(next).is_none_or(|b| (b.origin.y - b0.origin.y).abs() > px(1.)) {
+                                continue;
+                            }
+                        }
+                        let right = if upto < re { at(upto).map_or(clip.right(), |b| b.origin.x) } else { clip.right() };
+                        // The row again: formulas typeset, the text between them as it was.
+                        let mut text = String::new();
+                        let mut runs = Vec::new();
+                        let plain = |text: &mut String, runs: &mut Vec<TextRun>, t: &str| {
+                            if !t.is_empty() {
+                                text.push_str(t);
+                                runs.push(run(t.len(), &mono, FontWeight::NORMAL, FontStyle::Italic));
+                            }
+                        };
+                        let mut cursor = from;
+                        for &(i, it) in &here {
+                            let starts_here = it.range.start >= rs;
+                            let moved_here = moved.contains(&i);
+                            // Drawn on this row: one that starts here and was not moved on, or one
+                            // moved here from the row before.
+                            let prev = row_starts[k.saturating_sub(1)];
+                            if starts_here && !moved_here || !starts_here && moved_here && it.range.start >= prev {
+                                if starts_here {
+                                    plain(&mut text, &mut runs, &src[cursor.min(it.range.start)..it.range.start]);
+                                }
+                                let mut done = 0;
+                                if it.code {
+                                    runs.push(code_run(it.ts.text.len()));
+                                    done = it.ts.text.len();
+                                }
+                                for (r, sty) in &it.ts.styles {
+                                    if r.start > done {
+                                        runs.push(run(r.start - done, &family, FontWeight::NORMAL, FontStyle::Normal));
+                                    }
+                                    let (w, s) = match sty {
+                                        crate::math::Style::Italic => (FontWeight::NORMAL, FontStyle::Italic),
+                                        crate::math::Style::Bold => (FontWeight::BOLD, FontStyle::Normal),
+                                        crate::math::Style::BoldItalic => (FontWeight::BOLD, FontStyle::Italic),
+                                    };
+                                    runs.push(run(r.end - r.start, &family, w, s));
+                                    done = r.end;
+                                }
+                                if it.ts.text.len() > done {
+                                    runs.push(run(it.ts.text.len() - done, &family, FontWeight::NORMAL, FontStyle::Normal));
+                                }
+                                text.push_str(&it.ts.text);
+                            } else if starts_here {
+                                plain(&mut text, &mut runs, &src[cursor.min(it.range.start)..it.range.start]);
+                            }
+                            cursor = it.range.end;
+                        }
+                        if cursor < upto {
+                            plain(&mut text, &mut runs, &src[cursor..upto]);
+                        }
+                        // The math's font is set a little larger (math_size): STIX is small beside the code.
+                        let mut sized = Vec::new();
+                        let mut i = 0;
+                        for r in &runs {
+                            sized.push((i..i + r.len, r.font.family == family && family != mono));
+                            i += r.len;
+                        }
+                        let shaped = if sized.iter().any(|(_, m)| *m) {
+                            // One line, two sizes: shape each piece and paint them side by side.
+                            let mut pieces = Vec::new();
+                            let mut x = px(0.);
+                            for ((range, is_math), r) in sized.into_iter().zip(runs.iter()) {
+                                let size = if is_math { math_size } else { code_size };
+                                let l = window.text_system().shape_line(text[range].to_string().into(), size, std::slice::from_ref(r), None);
+                                let w = l.width;
+                                pieces.push((x, l));
+                                x += w;
+                            }
+                            pieces
+                        } else {
+                            vec![(px(0.), window.text_system().shape_line(text.into(), code_size, &runs, None))]
+                        };
+                        let cover = Bounds::from_corners(b0.origin, point(right.max(b0.origin.x), b0.bottom()));
+                        out.push((cover, shaped));
+                    }
+                }
+                Some((clip, out))
+            },
+            move |_, layout, window, cx| {
+                let Some((clip, rows)) = layout else { return };
+                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                    for (cover, pieces) in rows {
+                        window.paint_quad(fill(cover, bg));
+                        for (dx, line) in pieces {
+                            let _ = line.paint_background(cover.origin + point(dx, px(0.)), cover.size.height, TextAlign::Left, None, window, cx);
+                            let _ = line.paint(cover.origin + point(dx, px(0.)), cover.size.height, TextAlign::Left, None, window, cx);
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn render_right(&mut self, pal: &Pal, cx: &mut Context<Self>) -> impl IntoElement {

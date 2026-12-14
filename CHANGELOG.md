@@ -2,6 +2,16 @@
 
 Every release of catpad, newest first.
 
+## v0.4.2 (2026-12-13)
+
+The native app typesets math, as the page does.
+
+- The math in the agent's replies is typeset: `$\mathbb{R}$` reads ℝ, `$\pi^{-1}(U) \cong U \times F$` reads π⁻¹(U) ≅ U × F, with letters in italic and `\mathbf` in bold. `$…$`, `$$…$$`, `\(…\)` and `\[…\]` all count, and a paragraph that is one displayed formula is centred.
+- The math in the Lean comments is typeset over its source, and the comment's text closes up behind it, so a formula leaves no gap. A line the caret or selection is on shows its source, to be edited.
+- Inline code in the Lean comments (`` `…` ``) is drawn as code: upright, in the code's font and colour, on a shaded ground, without its backticks, even when it goes on over a line break.
+- The Lean buffer wraps long lines. Typeset math keeps to the rows the editor wraps the source into, and a formula that does not fit at the end of a row starts the next one.
+- The app has no KaTeX: a formula becomes Unicode text (`app/src/math.rs`). A script with no Unicode form keeps its `^` or `_`, a fraction is written with a slash, and a command it does not know keeps its backslash.
+
 ## v0.4.1 (2026-12-13)
 
 The native app: folding, bigger text, zoom, and its icon.
